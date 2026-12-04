@@ -29,12 +29,14 @@ import { FlateStream } from "./flate_stream.js";
 import { getEncoding } from "./encodings.js";
 import { MissingDataException } from "./core_utils.js";
 import { readFlate } from "./pdfa_xref_inspection.js";
+import { readIdentityUnicodeMap } from "./pdfa_unicode_inspection.js";
 import { Stream } from "./stream.js";
 
 const EMBEDDED = "6.2.11.4.1-1";
 const GLYPH = "6.2.11.4.1-2";
 const NOTDEF = "6.2.11.8-1";
-const RULES = [EMBEDDED, GLYPH, NOTDEF];
+const UNICODE = "6.2.11.7.2-1";
+const RULES = [EMBEDDED, GLYPH, NOTDEF, UNICODE];
 const UNKNOWN = Symbol("unknown");
 const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
 const MAX_DEPTH = 32;
@@ -43,6 +45,7 @@ const MAX_OPERATORS = 200_000;
 const MAX_GLYPHS = 500_000;
 const MAX_BYTES = 4 * 1024 * 1024;
 const TOTAL_BYTES = 16 * 1024 * 1024;
+const UNICODE_BYTES = 2 * 1024 * 1024;
 const FONT_KEYS = ["FontFile", "FontFile2", "FontFile3"];
 
 function absent(value) {
@@ -121,9 +124,9 @@ class PdfAFontInspection {
     this.checks = new Map();
     this.pageNodes = new Set();
     this.activeStreams = new Set();
-    this.streams = new Map();
+    this.streams = { decoded: new Map(), remaining: TOTAL_BYTES };
+    this.unicodeStreams = { decoded: new Map(), remaining: UNICODE_BYTES };
     this.fonts = new Map();
-    this.bytesRemaining = TOTAL_BYTES;
     this.visits = 0;
     this.operators = 0;
     this.counts = { pages: 0, streams: 0, fonts: 0, glyphs: 0 };
@@ -173,18 +176,18 @@ class PdfAFontInspection {
     return this.resolve(dict.getRaw(key));
   }
 
-  async bytes(stream) {
+  async bytes(stream, budget = this.streams) {
     if (
       !(stream instanceof BaseStream) ||
       !absent(this.field(stream.dict, "F"))
     ) {
       return null;
     }
-    if (this.streams.has(stream)) {
-      return this.streams.get(stream);
+    if (budget.decoded.has(stream)) {
+      return budget.decoded.get(stream);
     }
     let result = null;
-    const limit = Math.min(MAX_BYTES, this.bytesRemaining);
+    const limit = Math.min(MAX_BYTES, budget.remaining);
     const source = stream instanceof FlateStream ? stream.stream : stream;
     if (limit > 0 && source instanceof Stream && source.length <= MAX_BYTES) {
       try {
@@ -205,10 +208,12 @@ class PdfAFontInspection {
       }
     }
     if (result) {
-      this.bytesRemaining -= result.length;
-      this.counts.streams++;
+      budget.remaining -= result.length;
+      if (budget === this.streams) {
+        this.counts.streams++;
+      }
     }
-    this.streams.set(stream, result);
+    budget.decoded.set(stream, result);
     return result;
   }
 
@@ -563,6 +568,28 @@ class PdfAFontInspection {
     return names;
   }
 
+  async unicodeInfo(font, descendant) {
+    const system =
+      descendant instanceof Dict && this.field(descendant, "CIDSystemInfo");
+    const needsExplicitMap =
+      system instanceof Dict &&
+      this.field(system, "Registry") === "Adobe" &&
+      this.field(system, "Ordering") === "Identity";
+    const stream = this.field(font, "ToUnicode");
+    if (absent(stream)) {
+      return needsExplicitMap ? { map: null, needsExplicitMap } : null;
+    }
+    if (
+      !(stream instanceof BaseStream) ||
+      !absent(stream.dict.getRaw("UseCMap"))
+    ) {
+      return null;
+    }
+    const bytes = await this.bytes(stream, this.unicodeStreams);
+    const map = bytes && readIdentityUnicodeMap(bytes);
+    return map ? { map, needsExplicitMap } : null;
+  }
+
   async fontInfo(font) {
     const type = this.field(font, "Subtype");
     let target = font,
@@ -600,7 +627,8 @@ class PdfAFontInspection {
     } else {
       names = this.encoding(font);
     }
-    return { type, target, identity, cidMap, names, program: null };
+    const unicode = identity ? await this.unicodeInfo(font, target) : null;
+    return { type, target, identity, cidMap, names, unicode, program: null };
   }
 
   async embedded(info) {
@@ -732,6 +760,33 @@ class PdfAFontInspection {
     }
   }
 
+  showUnicode(code, unicode, path) {
+    if (unicode?.map?.mapped.has(code)) {
+      this.note(
+        UNICODE,
+        "pass",
+        path,
+        "The used source code has an explicit ToUnicode value."
+      );
+    } else if (
+      unicode?.needsExplicitMap &&
+      (!unicode.map || unicode.map.contains(code))
+    ) {
+      this.note(
+        UNICODE,
+        "fail",
+        path,
+        `Used source code <${code.toString(16).padStart(4, "0")}> has no ToUnicode value for this Adobe/Identity font.`
+      );
+    } else {
+      this.unknown(
+        path,
+        "No complete Unicode mapping could be verified for this used source code.",
+        [UNICODE]
+      );
+    }
+  }
+
   async showType3(name, font, state, path, depth) {
     const procedures = this.field(font, "CharProcs");
     if (!(procedures instanceof Dict)) {
@@ -792,7 +847,7 @@ class PdfAFontInspection {
 
   async show(strings, state, path, depth) {
     const { font, mode } = state;
-    const relevant = mode === 3 ? [NOTDEF] : RULES;
+    const relevant = mode === 3 ? [NOTDEF, UNICODE] : RULES;
     if (!(font instanceof Dict)) {
       this.unknown(
         path,
@@ -839,9 +894,16 @@ class PdfAFontInspection {
       this.unknown(
         path,
         "This font's original character mapping is not supported.",
-        visible ? [GLYPH, NOTDEF] : [NOTDEF]
+        visible ? [GLYPH, NOTDEF, UNICODE] : [NOTDEF, UNICODE]
       );
       return;
+    }
+    if (!composite) {
+      this.unknown(
+        path,
+        "Unicode mapping for this simple font is outside this inspection.",
+        [UNICODE]
+      );
     }
     const width = composite ? 2 : 1;
     for (const text of strings) {
@@ -868,6 +930,7 @@ class PdfAFontInspection {
             ? text.charCodeAt(i)
             : 256 * text.charCodeAt(i) + text.charCodeAt(i + 1);
         if (composite) {
+          this.showUnicode(code, info.unicode, path);
           this.showCid(code, info, program, path);
           continue;
         }
