@@ -16,6 +16,7 @@
 import { CIRCULAR_REF, Dict, isName, Name, Ref } from "./primitives.js";
 import { BaseStream } from "./base_stream.js";
 import { MissingDataException } from "./core_utils.js";
+import { stringToPDFString } from "./string_utils.js";
 
 const MAX_DEPTH = 48;
 const MAX_VISITS = 16_384;
@@ -43,6 +44,7 @@ const PAGE_RULES = [
   ...ANNOTATION_RULES,
   ...ACTION_RULES,
 ];
+const OPTIONAL_CONTENT_RULES = ["6.9-1", "6.9-2", "6.9-4"];
 const ALL_RULES = [
   "PDF-CATALOG",
   DOCUMENT_METADATA,
@@ -50,6 +52,7 @@ const ALL_RULES = [
   "6.4.1-2",
   ALTERNATE_PRESENTATIONS,
   DOCUMENT_REQUIREMENTS,
+  ...OPTIONAL_CONTENT_RULES,
   ...PAGE_RULES,
 ];
 
@@ -272,6 +275,10 @@ class PdfADocumentInspection {
     this.catalogNames(catalog.getRaw("Names"), `${path}/Names`);
     this.outlines(catalog.getRaw("Outlines"), `${path}/Outlines`);
     this.acroForm(catalog.getRaw("AcroForm"), `${path}/AcroForm`);
+    this.optionalContent(
+      catalog.getRaw("OCProperties"),
+      `${path}/OCProperties`
+    );
   }
 
   documentMetadata(catalog, path) {
@@ -876,6 +883,101 @@ class PdfADocumentInspection {
       }
     }
     active.delete(dict);
+  }
+
+  optionalContent(raw, path) {
+    path = referenceLocation(path, raw);
+    const properties = this.resolve(raw, true);
+    if (isAbsent(properties)) {
+      return;
+    }
+    if (!(properties instanceof Dict)) {
+      this.unknown(
+        OPTIONAL_CONTENT_RULES,
+        path,
+        "Optional-content properties could not be inspected."
+      );
+      return;
+    }
+    const names = new Set();
+    const defaultConfig = properties.getRaw("D");
+    if (!isAbsent(defaultConfig)) {
+      this.optionalContentConfig(defaultConfig, `${path}/D`, names);
+    }
+    const configsRaw = properties.getRaw("Configs");
+    const configs = this.resolve(configsRaw, true);
+    const configsPath = referenceLocation(`${path}/Configs`, configsRaw);
+    if (isAbsent(configs)) {
+      return;
+    }
+    if (!Array.isArray(configs)) {
+      this.unknown(
+        OPTIONAL_CONTENT_RULES,
+        configsPath,
+        "Alternate optional-content configurations could not be inspected."
+      );
+      return;
+    }
+    for (let i = 0; i < configs.length; i++) {
+      if (this.visits >= MAX_VISITS) {
+        this.unknown(
+          OPTIONAL_CONTENT_RULES,
+          configsPath,
+          "Optional-content configuration traversal limit exceeded."
+        );
+        break;
+      }
+      this.optionalContentConfig(configs[i], `${configsPath}[${i}]`, names);
+    }
+  }
+
+  optionalContentConfig(raw, path, names) {
+    path = referenceLocation(path, raw);
+    if (!this.take(OPTIONAL_CONTENT_RULES, path, 0)) {
+      return;
+    }
+    const config = this.resolve(raw, true);
+    if (!(config instanceof Dict)) {
+      this.unknown(
+        OPTIONAL_CONTENT_RULES,
+        path,
+        "Optional-content configuration could not be inspected."
+      );
+      return;
+    }
+    const nameRaw = config.getRaw("Name");
+    const name = this.resolve(nameRaw, true);
+    const namePath = referenceLocation(`${path}/Name`, nameRaw);
+    if (name === UNREADABLE) {
+      this.unknown(
+        ["6.9-1", "6.9-2"],
+        namePath,
+        "Optional-content configuration name could not be resolved."
+      );
+    } else {
+      const text = typeof name === "string" ? stringToPDFString(name) : null;
+      this.check(
+        "6.9-1",
+        !!text,
+        namePath,
+        "Optional-content configuration must have a nonempty /Name text string."
+      );
+      this.check(
+        "6.9-2",
+        !names.has(text),
+        namePath,
+        "Optional-content configuration /Name duplicates another name."
+      );
+      if (text !== null) {
+        names.add(text);
+      }
+    }
+    this.check(
+      "6.9-4",
+      !config.has("AS"),
+      `${path}/AS`,
+      "PDF/A-3 prohibits the /AS key in optional-content configurations."
+    );
   }
 
   catalogNames(raw, path) {
