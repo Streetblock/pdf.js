@@ -40,6 +40,7 @@ const MAX_DICTIONARY_BYTES = 64 * 1024;
 const MAX_SECTIONS = 128;
 const MAX_ENTRIES = 100_000;
 const MAX_OBJECT_STREAMS = 512;
+const OBJECT_BOUNDARIES = "6.1.9-1";
 const STREAM_IDS = ["6.1.7.1-1", "6.1.7.1-2", "6.1.7.1-3", "6.1.7.2-1"];
 const IDS = [
   "6.1.4-2",
@@ -49,6 +50,7 @@ const IDS = [
   "PDF-XREF-ENTRY",
   "PDF-XREF-PREV",
   "PDF-OBJECT-STREAM",
+  OBJECT_BOUNDARIES,
   ...HEX_STRING_RULES,
   ...STREAM_IDS,
 ];
@@ -66,7 +68,9 @@ function objectHeader(bytes, offset) {
   const lexer = new Lexer(new Stream(bytes, offset, end - offset));
   try {
     const number = lexer.getObj();
+    const numberEnd = lexer.stream.pos - 1;
     const generation = lexer.getObj();
+    const generationEnd = lexer.stream.pos - 1;
     if (
       Number.isSafeInteger(number) &&
       number > 0 &&
@@ -76,7 +80,13 @@ function objectHeader(bytes, offset) {
       isCmd(lexer.getObj(), "obj") &&
       lexer.currentChar !== -1
     ) {
-      return { number, generation, end: lexer.stream.pos - 1 };
+      return {
+        number,
+        generation,
+        numberEnd,
+        generationEnd,
+        end: lexer.stream.pos - 1,
+      };
     }
   } catch {
     // No safely recognizable header at the supplied offset.
@@ -433,28 +443,122 @@ class PdfAXRefInspection {
     return { kind: "table", dict, rows, offset };
   }
 
-  observeNonDictionaryHex(start, limit) {
+  nonStreamEnd(start, limit, boundary, observeHex) {
     const lexer = new Lexer(
       new Stream(this.bytes, start, limit - start),
       null,
-      token => this.observeHexString(token)
+      observeHex ? token => this.observeHexString(token) : null
     );
+    const ends = [];
     try {
       for (let token; (token = lexer.getObj()) !== EOF;) {
         if (isCmd(token, "endobj")) {
-          return;
+          const end = lexer.stream.pos - Number(lexer.currentChar !== -1);
+          const marker = end - 6;
+          if (
+            !ends.length &&
+            hasToken(this.bytes, marker, "endobj") &&
+            skipWhite(this.bytes, end, boundary) === boundary
+          ) {
+            return marker;
+          }
+          break;
         }
         if (isCmd(token, "stream") || isCmd(token, "obj")) {
+          break;
+        }
+        if (isCmd(token, "[")) {
+          ends.push("]");
+        } else if (isCmd(token, "<<")) {
+          ends.push(">>");
+        } else if (
+          (isCmd(token, "]") || isCmd(token, ">>")) &&
+          ends.pop() !== token.cmd
+        ) {
           break;
         }
       }
     } catch {
       // The unparsed portion may contain other strings.
     }
-    this.unknownHex(
-      start,
-      "The end of the PDF object could not be established for hexadecimal string inspection."
-    );
+    if (observeHex) {
+      this.unknownHex(
+        start,
+        "The end of the PDF object could not be established for hexadecimal string inspection."
+      );
+    }
+    return null;
+  }
+
+  inspectBoundaryHeader(offset, { numberEnd, generationEnd, end }) {
+    const { bytes } = this;
+    if (bytes[offset - 1] !== 10 && bytes[offset - 1] !== 13) {
+      this.note(
+        OBJECT_BOUNDARIES,
+        "fail",
+        offset,
+        "The object number must immediately follow an end-of-line marker."
+      );
+    }
+    if (
+      !isWhite(bytes[numberEnd]) ||
+      skipWhite(bytes, numberEnd, generationEnd) !== numberEnd + 1
+    ) {
+      this.note(
+        OBJECT_BOUNDARIES,
+        "fail",
+        numberEnd,
+        "One PDF whitespace byte must separate the object number and generation number."
+      );
+    }
+    if (!isWhite(bytes[generationEnd]) || generationEnd + 1 !== end - 3) {
+      this.note(
+        OBJECT_BOUNDARIES,
+        "fail",
+        generationEnd,
+        "One PDF whitespace byte must separate the generation number and obj keyword."
+      );
+    }
+    if (!eolSize(bytes, end)) {
+      this.note(
+        OBJECT_BOUNDARIES,
+        "fail",
+        end,
+        "The obj keyword must be followed immediately by an end-of-line marker."
+      );
+    }
+  }
+
+  inspectBoundaryEnd(offset, marker) {
+    if (marker === null) {
+      this.note(
+        OBJECT_BOUNDARIES,
+        "unknown",
+        offset,
+        "The closing endobj token could not be established."
+      );
+    } else if (this.bytes[marker - 1] !== 10 && this.bytes[marker - 1] !== 13) {
+      this.note(
+        OBJECT_BOUNDARIES,
+        "fail",
+        marker,
+        "The endobj keyword must immediately follow an end-of-line marker."
+      );
+    } else if (!eolSize(this.bytes, marker + 6)) {
+      this.note(
+        OBJECT_BOUNDARIES,
+        "fail",
+        marker + 6,
+        "The endobj keyword must be followed immediately by an end-of-line marker."
+      );
+    } else {
+      this.note(
+        OBJECT_BOUNDARIES,
+        "pass",
+        offset,
+        "Indirect object opening and closing checked."
+      );
+    }
   }
 
   async xrefStream(offset, dict, streamOffset) {
@@ -650,7 +754,7 @@ class PdfAXRefInspection {
     }
   }
 
-  inspectStreams(latest, revisions, complete) {
+  inspectObjects(latest, revisions, complete) {
     const { bytes, objectHeaders } = this;
     const points = new Set([bytes.length, ...objectHeaders.keys()]);
     const objects = new Map();
@@ -663,6 +767,7 @@ class PdfAXRefInspection {
     };
     const unknown = (offset, detail) => {
       this.unknownHex(offset, detail);
+      this.note(OBJECT_BOUNDARIES, "unknown", offset, detail);
       for (const id of STREAM_IDS) {
         this.note(id, "unknown", offset, detail);
       }
@@ -670,7 +775,7 @@ class PdfAXRefInspection {
     if (!complete) {
       unknown(
         null,
-        "The active stream inventory could not be established from the revision chain."
+        "The active object inventory could not be established from the revision chain."
       );
     }
     for (const row of latest.values()) {
@@ -712,6 +817,7 @@ class PdfAXRefInspection {
         );
         continue;
       }
+      this.inspectBoundaryHeader(offset, header);
       const dictLimit = Math.min(boundary, header.end + MAX_DICTIONARY_BYTES);
       const start = skipWhite(bytes, header.end, dictLimit);
       if (start >= dictLimit) {
@@ -722,7 +828,10 @@ class PdfAXRefInspection {
         continue;
       }
       if (bytes[start] !== 60 || bytes[start + 1] !== 60) {
-        this.observeNonDictionaryHex(start, dictLimit);
+        this.inspectBoundaryEnd(
+          offset,
+          this.nonStreamEnd(start, dictLimit, boundary, true)
+        );
         continue;
       }
       const parsed = parseDictionary(bytes, header.end, boundary, token =>
@@ -733,19 +842,25 @@ class PdfAXRefInspection {
         continue;
       }
       if (parsed.streamOffset === null) {
+        this.inspectBoundaryEnd(
+          offset,
+          this.nonStreamEnd(start, dictLimit, boundary, false)
+        );
         continue;
       }
       this.counts.inspectedStreams++;
       const { dict, streamOffset } = parsed;
       const length = resolve(dict.getRaw("Length"));
+      const { findings, endObject } = inspectPdfAStreamBounds(bytes, {
+        streamOffset,
+        boundary,
+        xrefOffset,
+        length,
+        unreadable,
+      });
+      this.inspectBoundaryEnd(offset, endObject);
       for (const finding of [
-        ...inspectPdfAStreamBounds(bytes, {
-          streamOffset,
-          boundary,
-          xrefOffset,
-          length,
-          unreadable,
-        }),
+        ...findings,
         ...inspectPdfAStreamFilters(dict, resolve, unreadable),
       ]) {
         this.note(finding.id, finding.status, streamOffset, finding.detail);
@@ -999,7 +1114,7 @@ class PdfAXRefInspection {
       }
     }
     const headerStatus = this.checks.get("PDF-XREF-ENTRY")?.status;
-    this.inspectStreams(
+    this.inspectObjects(
       latest,
       revisions,
       effectiveComplete && headerStatus === "pass"

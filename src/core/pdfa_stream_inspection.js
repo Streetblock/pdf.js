@@ -176,7 +176,13 @@ function inspectPdfAStreamBounds(
         : `Declared /Length ${length} does not match the ${Math.max(0, measured)} encoded bytes before endstream.`
     );
   }
-  return findings;
+  return {
+    findings,
+    endObject:
+      marker === null
+        ? null
+        : skipWhite(bytes, marker + ENDSTREAM.length, boundary),
+  };
 }
 
 export { inspectPdfAStreamBounds };
