@@ -15,6 +15,7 @@
 
 import { CIRCULAR_REF, Dict, isName, Name, Ref } from "./primitives.js";
 import { BaseStream } from "./base_stream.js";
+import { inspectPdfAOptionalContentGroups } from "./pdfa_object_inspection.js";
 import { MissingDataException } from "./core_utils.js";
 import { stringToPDFString } from "./string_utils.js";
 
@@ -44,7 +45,13 @@ const PAGE_RULES = [
   ...ANNOTATION_RULES,
   ...ACTION_RULES,
 ];
-const OPTIONAL_CONTENT_RULES = ["6.9-1", "6.9-2", "6.9-4"];
+const OPTIONAL_CONTENT_ORDER = "6.9-3";
+const OPTIONAL_CONTENT_RULES = [
+  "6.9-1",
+  "6.9-2",
+  OPTIONAL_CONTENT_ORDER,
+  "6.9-4",
+];
 const ALL_RULES = [
   "PDF-CATALOG",
   DOCUMENT_METADATA,
@@ -900,9 +907,12 @@ class PdfADocumentInspection {
       return;
     }
     const names = new Set();
+    let groups;
+    const getGroups = () =>
+      (groups ??= this.optionalContentGroups(properties.getRaw("OCGs"), path));
     const defaultConfig = properties.getRaw("D");
     if (!isAbsent(defaultConfig)) {
-      this.optionalContentConfig(defaultConfig, `${path}/D`, names);
+      this.optionalContentConfig(defaultConfig, `${path}/D`, names, getGroups);
     }
     const configsRaw = properties.getRaw("Configs");
     const configs = this.resolve(configsRaw, true);
@@ -927,11 +937,16 @@ class PdfADocumentInspection {
         );
         break;
       }
-      this.optionalContentConfig(configs[i], `${configsPath}[${i}]`, names);
+      this.optionalContentConfig(
+        configs[i],
+        `${configsPath}[${i}]`,
+        names,
+        getGroups
+      );
     }
   }
 
-  optionalContentConfig(raw, path, names) {
+  optionalContentConfig(raw, path, names, getGroups) {
     path = referenceLocation(path, raw);
     if (!this.take(OPTIONAL_CONTENT_RULES, path, 0)) {
       return;
@@ -978,6 +993,122 @@ class PdfADocumentInspection {
       `${path}/AS`,
       "PDF/A-3 prohibits the /AS key in optional-content configurations."
     );
+    this.optionalContentOrder(
+      config.getRaw("Order"),
+      `${path}/Order`,
+      getGroups
+    );
+  }
+
+  optionalContentGroups(raw, path) {
+    const inventory = inspectPdfAOptionalContentGroups(this.xref);
+    const registered = this.resolve(raw, true);
+    if (!Array.isArray(registered)) {
+      inventory.complete = false;
+      return inventory;
+    }
+    // Keep the catalog groups we can establish if the xref scan is incomplete.
+    for (let i = 0; i < registered.length; i++) {
+      const location = `${path}/OCGs[${i}]`;
+      if (!this.take([OPTIONAL_CONTENT_ORDER], location, 0)) {
+        inventory.complete = false;
+        break;
+      }
+      const ref = registered[i];
+      if (this.isOptionalContentGroup(ref, this.resolve(ref, true))) {
+        inventory.refs.add(ref.toString());
+      } else {
+        inventory.complete = false;
+      }
+    }
+    return inventory;
+  }
+
+  isOptionalContentGroup(ref, dict) {
+    return (
+      ref instanceof Ref &&
+      dict instanceof Dict &&
+      isName(this.resolve(dict.getRaw("Type")), "OCG")
+    );
+  }
+
+  optionalContentOrder(raw, path, getGroups) {
+    path = referenceLocation(path, raw);
+    const order = this.resolve(raw, true);
+    if (isAbsent(order)) {
+      this.check(OPTIONAL_CONTENT_ORDER, true, path);
+      return;
+    }
+    if (!Array.isArray(order)) {
+      this.unknown(
+        [OPTIONAL_CONTENT_ORDER],
+        path,
+        "Optional-content order could not be inspected as an array."
+      );
+      return;
+    }
+    const refs = new Set();
+    if (!this.orderGroups(order, path, 0, refs, new Set())) {
+      return;
+    }
+    const inventory = getGroups();
+    for (const id of inventory.refs) {
+      if (!refs.has(id)) {
+        const { num, gen } = Ref.fromString(id);
+        this.check(
+          OPTIONAL_CONTENT_ORDER,
+          false,
+          path,
+          `Optional-content group ${num} ${gen} R is missing from /Order.`
+        );
+        return;
+      }
+    }
+    if (!inventory.complete) {
+      this.unknown(
+        [OPTIONAL_CONTENT_ORDER],
+        path,
+        "The complete set of optional-content groups could not be established."
+      );
+    } else {
+      this.check(OPTIONAL_CONTENT_ORDER, true, path);
+    }
+  }
+
+  orderGroups(order, path, depth, refs, active) {
+    if (active.has(order)) {
+      this.unknown(
+        [OPTIONAL_CONTENT_ORDER],
+        path,
+        "Optional-content order contains a cyclic array."
+      );
+      return false;
+    }
+    active.add(order);
+    for (let i = 0; i < order.length; i++) {
+      const raw = order[i];
+      const location = referenceLocation(`${path}[${i}]`, raw);
+      if (!this.take([OPTIONAL_CONTENT_ORDER], location, depth)) {
+        return false;
+      }
+      const value = this.resolve(raw, true);
+      if (Array.isArray(value)) {
+        if (!this.orderGroups(value, location, depth + 1, refs, active)) {
+          return false;
+        }
+      } else if (this.isOptionalContentGroup(raw, value)) {
+        refs.add(raw.toString());
+      } else if (!(typeof value === "string" && depth > 0 && i === 0)) {
+        this.unknown(
+          [OPTIONAL_CONTENT_ORDER],
+          location,
+          "Optional-content order entry is unreadable or has an invalid type."
+        );
+        return false;
+      }
+    }
+    active.delete(order);
+    return true;
   }
 
   catalogNames(raw, path) {
