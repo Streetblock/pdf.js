@@ -73,6 +73,7 @@ import { inspectPdfAEmbeddedFiles } from "./pdfa_embedded_file_inspection.js";
 import { inspectPdfAFonts } from "./pdfa_font_inspection.js";
 import { inspectPdfAGraphics } from "./pdfa_color_inspection.js";
 import { inspectPdfAMetadata } from "./pdfa_object_inspection.js";
+import { inspectPdfANames } from "./pdfa_name_inspection.js";
 import { inspectPdfAXRef } from "./pdfa_xref_inspection.js";
 import { Intersector } from "./intersector.js";
 import { Linearization } from "./parser.js";
@@ -1181,6 +1182,7 @@ class PDFDocument {
     });
     const document = inspectPdfADocument(this.xref, trusted);
     const content = inspectPdfAContent(this.xref, trusted);
+    const names = inspectPdfANames(this.xref, trusted);
     const metadata = inspectPdfAMetadata(this.xref, trusted);
     const embeddedFiles = inspectPdfAEmbeddedFiles(this.xref, trusted);
     const fonts = await inspectPdfAFonts(this.xref, trusted);
@@ -1196,6 +1198,7 @@ class PDFDocument {
         xref,
         document,
         content,
+        names,
         metadata,
         embeddedFiles,
         fonts,
@@ -1231,6 +1234,7 @@ class PDFDocument {
       xref,
       document,
       content,
+      names,
       metadata,
       embeddedFiles,
       fonts,
