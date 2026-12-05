@@ -22,6 +22,9 @@ const UNREADABLE = Symbol("unreadable");
 const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
 
 const ACTION_RULES = ["6.5.1-1", "6.5.1-2"];
+const ALTERNATE_PRESENTATIONS = "6.10-1";
+const PRESENTATION_STEPS = "6.10-2";
+const DOCUMENT_REQUIREMENTS = "6.11-1";
 const ANNOTATION_RULES = [
   "PDF-ANNOTATION",
   "6.3.1-1",
@@ -34,10 +37,18 @@ const ANNOTATION_RULES = [
 const PAGE_RULES = [
   "PDF-PAGE-TREE",
   "6.5.2-2",
+  PRESENTATION_STEPS,
   ...ANNOTATION_RULES,
   ...ACTION_RULES,
 ];
-const ALL_RULES = ["PDF-CATALOG", "6.5.2-1", "6.4.1-2", ...PAGE_RULES];
+const ALL_RULES = [
+  "PDF-CATALOG",
+  "6.5.2-1",
+  "6.4.1-2",
+  ALTERNATE_PRESENTATIONS,
+  DOCUMENT_REQUIREMENTS,
+  ...PAGE_RULES,
+];
 
 // ISO 19005-3:2012 §§ 6.3.1, 6.5.1. See the veraPDF A/B/U profiles for
 // the corresponding rule identifiers.
@@ -163,7 +174,7 @@ class PdfADocumentInspection {
     return false;
   }
 
-  resolve(raw) {
+  resolve(raw, allowNull = false) {
     if (!(raw instanceof Ref)) {
       return raw;
     }
@@ -173,7 +184,11 @@ class PdfADocumentInspection {
         return UNREADABLE;
       }
       const value = this.xref.fetch(raw);
-      return isAbsent(value) || value === CIRCULAR_REF ? UNREADABLE : value;
+      return value === undefined ||
+        (!allowNull && value === null) ||
+        value === CIRCULAR_REF
+        ? UNREADABLE
+        : value;
     } catch (error) {
       if (error instanceof MissingDataException) {
         throw error;
@@ -239,6 +254,7 @@ class PdfADocumentInspection {
       this.pageNode(pages, null, `${path}/Pages`, 0);
     }
     this.forbidActions("6.5.2-1", catalog, ["AA"], path);
+    this.forbidEntry(DOCUMENT_REQUIREMENTS, catalog, "Requirements", path);
     this.additionalActions(catalog, path);
     const open = catalog.getRaw("OpenAction");
     if (!isAbsent(open)) {
@@ -269,6 +285,22 @@ class PdfADocumentInspection {
         isName(value, expected),
         location,
         `Expected /${expected}.`
+      );
+    }
+  }
+
+  forbidEntry(id, dict, key, path) {
+    const raw = dict.getRaw(key);
+    const value = this.resolve(raw, true);
+    const location = referenceLocation(`${path}/${key}`, raw);
+    if (value === UNREADABLE) {
+      this.unknown([id], location, "Entry value could not be resolved.");
+    } else {
+      this.check(
+        id,
+        isAbsent(value),
+        location,
+        `PDF/A-3 prohibits /${key} here.`
       );
     }
   }
@@ -314,6 +346,7 @@ class PdfADocumentInspection {
     if (!isAbsent(parent) && isName(type, "Page")) {
       this.counts.pages++;
       this.forbidActions("6.5.2-2", dict, ["AA"], path);
+      this.forbidEntry(PRESENTATION_STEPS, dict, "PresSteps", path);
       this.additionalActions(dict, path);
       this.pageAnnotations(dict.getRaw("Annots"), `${path}/Annots`);
       if (!isAbsent(dict.getRaw("PresSteps"))) {
@@ -807,18 +840,29 @@ class PdfADocumentInspection {
   }
 
   catalogNames(raw, path) {
-    if (isAbsent(raw)) {
+    const names = this.resolve(raw, true);
+    if (isAbsent(names)) {
+      this.check(
+        ALTERNATE_PRESENTATIONS,
+        true,
+        `${path}/AlternatePresentations`
+      );
       return;
     }
-    const names = this.resolve(raw);
     if (!(names instanceof Dict)) {
       this.unknown(
-        ACTION_RULES,
+        [ALTERNATE_PRESENTATIONS, ...ACTION_RULES],
         path,
         "The catalog name dictionary could not be inspected."
       );
       return;
     }
+    this.forbidEntry(
+      ALTERNATE_PRESENTATIONS,
+      names,
+      "AlternatePresentations",
+      path
+    );
     if (!isAbsent(names.getRaw("AlternatePresentations"))) {
       this.unknown(
         ACTION_RULES,
