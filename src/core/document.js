@@ -71,6 +71,7 @@ import { inspectPdfADocument } from "./pdfa_document_inspection.js";
 import { inspectPdfAEmbeddedFiles } from "./pdfa_embedded_file_inspection.js";
 import { inspectPdfAFonts } from "./pdfa_font_inspection.js";
 import { inspectPdfAGraphics } from "./pdfa_color_inspection.js";
+import { inspectPdfAMetadata } from "./pdfa_object_inspection.js";
 import { inspectPdfAXRef } from "./pdfa_xref_inspection.js";
 import { Intersector } from "./intersector.js";
 import { Linearization } from "./parser.js";
@@ -1177,6 +1178,7 @@ class PDFDocument {
     const trusted =
       !recoveryMode && xrefSectionsComplete && trailer instanceof Dict;
     const document = inspectPdfADocument(this.xref, trusted);
+    const metadata = inspectPdfAMetadata(this.xref, trusted);
     const embeddedFiles = inspectPdfAEmbeddedFiles(this.xref, trusted);
     const fonts = await inspectPdfAFonts(this.xref, trusted);
     const { colors, transparency } = await inspectPdfAGraphics(
@@ -1190,6 +1192,7 @@ class PDFDocument {
         trailer: null,
         xref,
         document,
+        metadata,
         embeddedFiles,
         fonts,
         colors,
@@ -1223,6 +1226,7 @@ class PDFDocument {
       trailer: { id, hasEncrypt: trailer.has("Encrypt") },
       xref,
       document,
+      metadata,
       embeddedFiles,
       fonts,
       colors,

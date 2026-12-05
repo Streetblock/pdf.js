@@ -849,6 +849,21 @@ class XRef {
     return entry && !entry.free && entry.offset ? entry : null;
   }
 
+  getActiveObjectRefsForInspection(maxSlots, maxRefs) {
+    const refs = [];
+    const end = Math.min(this.#entries.length, maxSlots);
+    for (let num = 1; num < end; num++) {
+      const entry = this.getEntry(num);
+      if (entry) {
+        if (refs.length === maxRefs) {
+          return { refs, complete: false };
+        }
+        refs.push(Ref.get(num, entry.uncompressed ? entry.gen : 0));
+      }
+    }
+    return { refs, complete: end === this.#entries.length };
+  }
+
   fetchIfRef(obj, suppressEncryption = false) {
     return obj instanceof Ref ? this.fetch(obj, suppressEncryption) : obj;
   }
