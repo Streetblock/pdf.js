@@ -14,8 +14,15 @@
  */
 
 import { Cmd, Dict, EOF, isCmd, isName, Ref } from "./primitives.js";
+import { eolSize, hasToken, isWhite, skipWhite } from "./pdfa_raw_syntax.js";
 import { Lexer, Parser } from "./parser.js";
+import {
+  resolvePdfAObject,
+  UNREADABLE_PDF_A_OBJECT,
+} from "./pdfa_object_inspection.js";
 import { bytesToString } from "../shared/util.js";
+import { inspectPdfAStreamBounds } from "./pdfa_stream_inspection.js";
+import { inspectPdfAStreamFilters } from "./pdfa_stream_rules.js";
 import { PredictorStream } from "./predictor_stream.js";
 import { Stream } from "./stream.js";
 
@@ -26,6 +33,7 @@ const MAX_DICTIONARY_BYTES = 64 * 1024;
 const MAX_SECTIONS = 128;
 const MAX_ENTRIES = 100_000;
 const MAX_OBJECT_STREAMS = 512;
+const STREAM_IDS = ["6.1.7.1-1", "6.1.7.1-2", "6.1.7.1-3", "6.1.7.2-1"];
 const IDS = [
   "6.1.4-2",
   "PDF-XREF-TARGET",
@@ -34,55 +42,9 @@ const IDS = [
   "PDF-XREF-ENTRY",
   "PDF-XREF-PREV",
   "PDF-OBJECT-STREAM",
+  ...STREAM_IDS,
 ];
 const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
-
-function isWhite(byte) {
-  return (
-    byte === 0 ||
-    byte === 9 ||
-    byte === 10 ||
-    byte === 12 ||
-    byte === 13 ||
-    byte === 32
-  );
-}
-
-function eolSize(bytes, offset) {
-  if (bytes[offset] === 13) {
-    return bytes[offset + 1] === 10 ? 2 : 1;
-  }
-  return bytes[offset] === 10 ? 1 : 0;
-}
-
-function isDelimiter(byte) {
-  return isWhite(byte) || "()<>[]{}/%".includes(String.fromCharCode(byte));
-}
-
-function hasToken(bytes, offset, token) {
-  return (
-    offset >= 0 &&
-    offset + token.length <= bytes.length &&
-    bytesToString(bytes.subarray(offset, offset + token.length)) === token &&
-    (offset + token.length === bytes.length ||
-      isDelimiter(bytes[offset + token.length]))
-  );
-}
-
-function skipWhite(bytes, offset, limit) {
-  while (offset < limit) {
-    if (isWhite(bytes[offset])) {
-      offset++;
-    } else if (bytes[offset] === 37) {
-      while (offset < limit && !eolSize(bytes, offset)) {
-        offset++;
-      }
-    } else {
-      break;
-    }
-  }
-  return offset;
-}
 
 function objectHeader(bytes, offset) {
   if (
@@ -116,8 +78,8 @@ function objectHeader(bytes, offset) {
     : null;
 }
 
-function parseDictionary(bytes, offset) {
-  const end = Math.min(bytes.length, offset + MAX_DICTIONARY_BYTES);
+function parseDictionary(bytes, offset, boundary = bytes.length) {
+  const end = Math.min(boundary, offset + MAX_DICTIONARY_BYTES);
   const start = skipWhite(bytes, offset, end);
   if (start + 1 >= end || bytes[start] !== 60 || bytes[start + 1] !== 60) {
     return null;
@@ -172,16 +134,19 @@ async function readFlate(data, limit) {
 }
 
 class PdfAXRefInspection {
-  constructor(bytes, encrypted) {
+  constructor(bytes, encrypted, pdfXRef) {
     this.bytes = bytes;
     this.encrypted = encrypted;
+    this.pdfXRef = pdfXRef;
     this.checks = new Map();
+    this.objectHeaders = new Map();
     this.counts = {
       revisions: 0,
       tables: 0,
       streams: 0,
       objectStreams: 0,
       entries: 0,
+      inspectedStreams: 0,
     };
     this.decodedRemaining = MAX_TOTAL_DECODED_BYTES;
   }
@@ -614,6 +579,9 @@ class PdfAXRefInspection {
       }
       const valid =
         header?.number === number && header.generation === row.generation;
+      if (valid) {
+        this.objectHeaders.set(row.offset, header);
+      }
       this.note(
         id,
         valid ? "pass" : "fail",
@@ -622,6 +590,105 @@ class PdfAXRefInspection {
           ? "Uncompressed offsets point to matching indirect object headers."
           : `Entry ${number} ${row.generation} points to byte ${row.offset} without a matching indirect object header.`
       );
+    }
+  }
+
+  inspectStreams(latest, revisions, complete) {
+    const { bytes, objectHeaders } = this;
+    const points = new Set([bytes.length, ...objectHeaders.keys()]);
+    const objects = new Map();
+    const unreadable = UNREADABLE_PDF_A_OBJECT;
+    const resolve = raw => {
+      if (!(raw instanceof Ref)) {
+        return raw;
+      }
+      return this.pdfXRef ? resolvePdfAObject(this.pdfXRef, raw) : unreadable;
+    };
+    const unknown = (offset, detail) => {
+      for (const id of STREAM_IDS) {
+        this.note(id, "unknown", offset, detail);
+      }
+    };
+    if (!complete) {
+      unknown(
+        null,
+        "The active stream inventory could not be established from the revision chain."
+      );
+    }
+    for (const row of latest.values()) {
+      if (row.type === 1) {
+        objects.set(row.offset, null);
+      }
+    }
+    for (const revision of revisions) {
+      for (const section of [revision.primary, revision.supplement]) {
+        if (!section) {
+          continue;
+        }
+        points.add(section.offset);
+        if (section.kind === "stream") {
+          objects.set(
+            section.offset,
+            section === revision.primary ? section.offset : null
+          );
+          if (!objectHeaders.has(section.offset)) {
+            objectHeaders.set(
+              section.offset,
+              objectHeader(bytes, section.offset)
+            );
+          }
+        }
+      }
+    }
+    const ordered = [...points].sort((a, b) => a - b);
+    const bounds = new Map(
+      ordered.slice(0, -1).map((offset, index) => [offset, ordered[index + 1]])
+    );
+    for (const [offset, xrefOffset] of objects) {
+      const header = objectHeaders.get(offset);
+      const boundary = bounds.get(offset);
+      if (!header || !boundary) {
+        unknown(
+          offset,
+          "The indirect object boundary could not be established."
+        );
+        continue;
+      }
+      const dictLimit = Math.min(boundary, header.end + MAX_DICTIONARY_BYTES);
+      const start = skipWhite(bytes, header.end, dictLimit);
+      if (start >= dictLimit) {
+        unknown(
+          offset,
+          "The PDF object could not be identified within the inspection limit."
+        );
+        continue;
+      }
+      if (bytes[start] !== 60 || bytes[start + 1] !== 60) {
+        continue;
+      }
+      const parsed = parseDictionary(bytes, header.end, boundary);
+      if (!parsed) {
+        unknown(offset, "The PDF object dictionary could not be inspected.");
+        continue;
+      }
+      if (parsed.streamOffset === null) {
+        continue;
+      }
+      this.counts.inspectedStreams++;
+      const { dict, streamOffset } = parsed;
+      const length = resolve(dict.getRaw("Length"));
+      for (const finding of [
+        ...inspectPdfAStreamBounds(bytes, {
+          streamOffset,
+          boundary,
+          xrefOffset,
+          length,
+          unreadable,
+        }),
+        ...inspectPdfAStreamFilters(dict, resolve, unreadable),
+      ]) {
+        this.note(finding.id, finding.status, streamOffset, finding.detail);
+      }
     }
   }
 
@@ -817,6 +884,12 @@ class PdfAXRefInspection {
         );
       }
     }
+    const headerStatus = this.checks.get("PDF-XREF-ENTRY")?.status;
+    this.inspectStreams(
+      latest,
+      revisions,
+      effectiveComplete && headerStatus === "pass"
+    );
   }
 
   async inspect(offset) {
@@ -903,7 +976,7 @@ class PdfAXRefInspection {
   }
 }
 
-async function inspectPdfAXRef(stream, { linearized, encrypted }) {
+async function inspectPdfAXRef(stream, { linearized, encrypted, pdfXRef }) {
   const { end } = stream;
   if (end > MAX_FILE_BYTES || linearized) {
     const inspection = new PdfAXRefInspection(null, encrypted);
@@ -917,7 +990,7 @@ async function inspectPdfAXRef(stream, { linearized, encrypted }) {
   // Absolute offsets in startxref and xref rows are relative to byte zero,
   // including a possible leading prefix skipped by the renderer.
   const bytes = stream.getByteRange(0, end);
-  const inspection = new PdfAXRefInspection(bytes, encrypted);
+  const inspection = new PdfAXRefInspection(bytes, encrypted, pdfXRef);
   const tailStart = Math.max(0, bytes.length - 16_384);
   const tail = bytesToString(bytes.subarray(tailStart));
   const pointers = tail.matchAll(

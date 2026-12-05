@@ -1171,12 +1171,13 @@ class PDFDocument {
     // XRef normally retains the latest effective trailer. A recovered or
     // incomplete cross-reference chain cannot establish which trailer applies.
     const trailer = this.xref.trailer;
+    const trusted =
+      !recoveryMode && xrefSectionsComplete && trailer instanceof Dict;
     const xref = await inspectPdfAXRef(this.stream, {
       linearized: !!this.linearization,
       encrypted: !!this.xref.encrypt,
+      pdfXRef: trusted ? this.xref : null,
     });
-    const trusted =
-      !recoveryMode && xrefSectionsComplete && trailer instanceof Dict;
     const document = inspectPdfADocument(this.xref, trusted);
     const metadata = inspectPdfAMetadata(this.xref, trusted);
     const embeddedFiles = inspectPdfAEmbeddedFiles(this.xref, trusted);

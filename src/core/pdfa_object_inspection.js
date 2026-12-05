@@ -199,4 +199,9 @@ function inspectPdfAOptionalContentGroups(xref) {
   return { refs, complete };
 }
 
-export { inspectPdfAMetadata, inspectPdfAOptionalContentGroups };
+export {
+  inspectPdfAMetadata,
+  inspectPdfAOptionalContentGroups,
+  resolve as resolvePdfAObject,
+  UNREADABLE as UNREADABLE_PDF_A_OBJECT,
+};
