@@ -14,12 +14,14 @@
  */
 
 import { CIRCULAR_REF, Dict, isName, Name, Ref } from "./primitives.js";
+import { BaseStream } from "./base_stream.js";
 import { MissingDataException } from "./core_utils.js";
 
 const MAX_DEPTH = 48;
 const MAX_VISITS = 16_384;
 const UNREADABLE = Symbol("unreadable");
 const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
+const DOCUMENT_METADATA = "6.6.2.1-1";
 
 const ACTION_RULES = ["6.5.1-1", "6.5.1-2"];
 const ALTERNATE_PRESENTATIONS = "6.10-1";
@@ -43,6 +45,7 @@ const PAGE_RULES = [
 ];
 const ALL_RULES = [
   "PDF-CATALOG",
+  DOCUMENT_METADATA,
   "6.5.2-1",
   "6.4.1-2",
   ALTERNATE_PRESENTATIONS,
@@ -221,6 +224,7 @@ class PdfADocumentInspection {
       "Trailer /Root is not an indirect reference."
     );
     this.requireName("PDF-CATALOG", catalog, "Type", "Catalog", path);
+    this.documentMetadata(catalog, path);
     const pages = catalog.getRaw("Pages");
     this.check(
       "PDF-CATALOG",
@@ -268,6 +272,41 @@ class PdfADocumentInspection {
     this.catalogNames(catalog.getRaw("Names"), `${path}/Names`);
     this.outlines(catalog.getRaw("Outlines"), `${path}/Outlines`);
     this.acroForm(catalog.getRaw("AcroForm"), `${path}/AcroForm`);
+  }
+
+  documentMetadata(catalog, path) {
+    const raw = catalog.getRaw("Metadata");
+    const location = referenceLocation(`${path}/Metadata`, raw);
+    const stream = this.resolve(raw, true);
+    if (stream === UNREADABLE) {
+      this.unknown(
+        [DOCUMENT_METADATA],
+        location,
+        "Document metadata stream reference could not be resolved."
+      );
+    } else if (stream instanceof BaseStream && stream.dict instanceof Dict) {
+      this.requireName(
+        DOCUMENT_METADATA,
+        stream.dict,
+        "Type",
+        "Metadata",
+        location
+      );
+      this.requireName(
+        DOCUMENT_METADATA,
+        stream.dict,
+        "Subtype",
+        "XML",
+        location
+      );
+    } else {
+      this.check(
+        DOCUMENT_METADATA,
+        false,
+        location,
+        "Catalog /Metadata must refer to the document metadata stream."
+      );
+    }
   }
 
   requireName(id, dict, key, expected, path) {
