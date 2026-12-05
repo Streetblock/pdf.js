@@ -40,6 +40,7 @@ class PdfAContentInspection {
     this.checks = new Map();
     this.objects = new Set();
     this.streams = new Set();
+    this.patternResources = new Set();
     this.visits = MAX_VISITS;
     this.tokens = MAX_TOKENS;
     this.bytes = TOTAL_CONTENT_BYTES;
@@ -118,12 +119,26 @@ class PdfAContentInspection {
   dictionary(dict, value, path) {
     const type = this.resolve(dict.getRaw("Type"));
     const subtype = this.resolve(dict.getRaw("Subtype"));
-    if (
+    const form =
       value instanceof BaseStream &&
-      (isName(subtype, "Form") ||
-        this.resolve(dict.getRaw("PatternType")) === 1)
-    ) {
+      isName(subtype, "Form") &&
+      (absent(type) || isName(type, "XObject"));
+    const tiling =
+      value instanceof BaseStream &&
+      isName(type, "Pattern") &&
+      absent(subtype) &&
+      this.resolve(dict.getRaw("PatternType")) === 1;
+    if (form || tiling) {
       this.content([value], path);
+    }
+    if (
+      form ||
+      tiling ||
+      isName(type, "Page") ||
+      isName(type, "Pages") ||
+      isName(subtype, "Type3")
+    ) {
+      this.patterns(dict, path, 0);
     }
     if (isName(type, "Page")) {
       const contents = this.resolve(dict.getRaw("Contents"));
@@ -168,6 +183,50 @@ class PdfAContentInspection {
           `${path}/CharProcs`,
           "The Type 3 glyph procedures could not be inspected."
         );
+      }
+    }
+  }
+
+  patterns(owner, path, depth) {
+    const resources = this.resolve(owner.getRaw("Resources"));
+    if (!(resources instanceof Dict) || this.patternResources.has(resources)) {
+      return;
+    }
+    this.patternResources.add(resources);
+    const patterns = this.resolve(resources.getRaw("Pattern"));
+    if (absent(patterns)) {
+      return;
+    }
+    if (!(patterns instanceof Dict) || depth > MAX_DEPTH) {
+      this.unknown(
+        IDS,
+        `${path}/Resources/Pattern`,
+        "The pattern resources could not be inspected."
+      );
+      return;
+    }
+    for (const [name, raw] of patterns.getRawEntries()) {
+      const location = `${path}/Resources/Pattern/${name.slice(0, 64)}`;
+      if (this.visits-- <= 0) {
+        this.unknown(
+          IDS,
+          location,
+          "The pattern resource inspection reached its limit."
+        );
+        return;
+      }
+      const stream = this.resolve(raw);
+      if (
+        stream instanceof BaseStream &&
+        stream.dict instanceof Dict &&
+        this.resolve(stream.dict.getRaw("PatternType")) === 1 &&
+        absent(this.resolve(stream.dict.getRaw("Subtype")))
+      ) {
+        const type = this.resolve(stream.dict.getRaw("Type"));
+        if (absent(type) || isName(type, "Pattern")) {
+          this.content([stream], location);
+          this.patterns(stream.dict, location, depth + 1);
+        }
       }
     }
   }
