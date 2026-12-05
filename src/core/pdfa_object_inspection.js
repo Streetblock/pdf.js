@@ -52,7 +52,7 @@ function resolve(xref, raw) {
   }
 }
 
-function readPacket(xref, stream, limit) {
+function readPdfAStreamBytes(xref, stream, limit) {
   const dict = stream.dict;
   // PDF.js can return undecoded bytes for unrecognized filters and substitutes
   // NullStream for certain errors. An external stream has no local packet.
@@ -118,7 +118,8 @@ function inspectPdfAMetadata(xref, trusted) {
       MAX_TOTAL_PACKET_BYTES - bytesRead
     );
     const bytes =
-      metadataSeen.size <= MAX_PACKETS && readPacket(xref, stream, limit);
+      metadataSeen.size <= MAX_PACKETS &&
+      readPdfAStreamBytes(xref, stream, limit);
     // Failed or oversized streams can still use the full decode allowance.
     bytesRead += bytes ? bytes.length : limit;
     if (bytes) {
@@ -202,6 +203,7 @@ function inspectPdfAOptionalContentGroups(xref) {
 export {
   inspectPdfAMetadata,
   inspectPdfAOptionalContentGroups,
+  readPdfAStreamBytes,
   resolve as resolvePdfAObject,
   UNREADABLE as UNREADABLE_PDF_A_OBJECT,
 };

@@ -14,7 +14,14 @@
  */
 
 import { Cmd, Dict, EOF, isCmd, isName, Ref } from "./primitives.js";
-import { eolSize, hasToken, isWhite, skipWhite } from "./pdfa_raw_syntax.js";
+import {
+  eolSize,
+  hasToken,
+  HEX_STRING_RULES,
+  inspectPdfAHexString,
+  isWhite,
+  skipWhite,
+} from "./pdfa_raw_syntax.js";
 import { Lexer, Parser } from "./parser.js";
 import {
   resolvePdfAObject,
@@ -42,6 +49,7 @@ const IDS = [
   "PDF-XREF-ENTRY",
   "PDF-XREF-PREV",
   "PDF-OBJECT-STREAM",
+  ...HEX_STRING_RULES,
   ...STREAM_IDS,
 ];
 const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
@@ -78,14 +86,23 @@ function objectHeader(bytes, offset) {
     : null;
 }
 
-function parseDictionary(bytes, offset, boundary = bytes.length) {
+function parseDictionary(
+  bytes,
+  offset,
+  boundary = bytes.length,
+  onHexString = null
+) {
   const end = Math.min(boundary, offset + MAX_DICTIONARY_BYTES);
   const start = skipWhite(bytes, offset, end);
   if (start + 1 >= end || bytes[start] !== 60 || bytes[start + 1] !== 60) {
     return null;
   }
   try {
-    const lexer = new Lexer(new Stream(bytes, start, end - start));
+    const lexer = new Lexer(
+      new Stream(bytes, start, end - start),
+      null,
+      onHexString
+    );
     const parser = new Parser({ lexer, xref: null });
     const dict = parser.getObj();
     return dict instanceof Dict
@@ -167,6 +184,16 @@ class PdfAXRefInspection {
     for (const id of IDS) {
       this.note(id, "unknown", null, detail);
     }
+  }
+
+  unknownHex(offset, detail) {
+    for (const id of HEX_STRING_RULES) {
+      this.note(id, "unknown", offset, detail);
+    }
+  }
+
+  observeHexString(token) {
+    inspectPdfAHexString(token, this.note.bind(this));
   }
 
   finish() {
@@ -367,8 +394,14 @@ class PdfAXRefInspection {
       }
       cursor = skipWhite(bytes, cursor, Math.min(bytes.length, cursor + 8192));
     }
-    const dict = parseDictionary(bytes, cursor + 7)?.dict;
+    const dict = parseDictionary(bytes, cursor + 7, bytes.length, token =>
+      this.observeHexString(token)
+    )?.dict;
     if (!dict) {
+      this.unknownHex(
+        cursor,
+        "The trailer dictionary could not be inspected for hexadecimal strings."
+      );
       this.note(
         id,
         "unknown",
@@ -398,6 +431,30 @@ class PdfAXRefInspection {
       "Cross-reference table subsection and row format checked."
     );
     return { kind: "table", dict, rows, offset };
+  }
+
+  observeNonDictionaryHex(start, limit) {
+    const lexer = new Lexer(
+      new Stream(this.bytes, start, limit - start),
+      null,
+      token => this.observeHexString(token)
+    );
+    try {
+      for (let token; (token = lexer.getObj()) !== EOF;) {
+        if (isCmd(token, "endobj")) {
+          return;
+        }
+        if (isCmd(token, "stream") || isCmd(token, "obj")) {
+          break;
+        }
+      }
+    } catch {
+      // The unparsed portion may contain other strings.
+    }
+    this.unknownHex(
+      start,
+      "The end of the PDF object could not be established for hexadecimal string inspection."
+    );
   }
 
   async xrefStream(offset, dict, streamOffset) {
@@ -605,6 +662,7 @@ class PdfAXRefInspection {
       return this.pdfXRef ? resolvePdfAObject(this.pdfXRef, raw) : unreadable;
     };
     const unknown = (offset, detail) => {
+      this.unknownHex(offset, detail);
       for (const id of STREAM_IDS) {
         this.note(id, "unknown", offset, detail);
       }
@@ -664,9 +722,12 @@ class PdfAXRefInspection {
         continue;
       }
       if (bytes[start] !== 60 || bytes[start + 1] !== 60) {
+        this.observeNonDictionaryHex(start, dictLimit);
         continue;
       }
-      const parsed = parseDictionary(bytes, header.end, boundary);
+      const parsed = parseDictionary(bytes, header.end, boundary, token =>
+        this.observeHexString(token)
+      );
       if (!parsed) {
         unknown(offset, "The PDF object dictionary could not be inspected.");
         continue;
@@ -760,10 +821,21 @@ class PdfAXRefInspection {
       if (lexer.getObj() !== EOF) {
         return {};
       }
+      const hexStrings = new Map();
       for (let i = 0; i < offsets.length; i++) {
         const body = decoded.subarray(offsets[i], offsets[i + 1]);
+        const checks = new Map();
         const parser = new Parser({
-          lexer: new Lexer(new Stream(body)),
+          lexer: new Lexer(new Stream(body), null, token => {
+            inspectPdfAHexString(token, (id, status, position, detail) => {
+              if (
+                !checks.has(id) ||
+                RANK[status] > RANK[checks.get(id).status]
+              ) {
+                checks.set(id, { id, status, position, detail });
+              }
+            });
+          }),
           xref: null,
         });
         const object = parser.getObj();
@@ -774,8 +846,11 @@ class PdfAXRefInspection {
         ) {
           return {};
         }
+        if (checks.size) {
+          hexStrings.set(i, checks);
+        }
       }
-      return { numbers };
+      return { numbers, hexStrings };
     } catch {
       return {};
     }
@@ -828,6 +903,12 @@ class PdfAXRefInspection {
         }
         const container = latest.get(row.offset);
         if (!container || container.type !== 1 || container.generation !== 0) {
+          if (entries === latest) {
+            this.unknownHex(
+              row.location,
+              "A compressed object has no readable object stream."
+            );
+          }
           this.note(
             id,
             effectiveComplete ? "fail" : "unknown",
@@ -839,6 +920,12 @@ class PdfAXRefInspection {
         const key = `${row.offset}@${container.offset}`;
         if (!cache.has(key)) {
           if (cache.size >= MAX_OBJECT_STREAMS) {
+            if (entries === latest) {
+              this.unknownHex(
+                container.offset,
+                "The object stream inspection limit was reached."
+              );
+            }
             this.note(
               id,
               "unknown",
@@ -855,6 +942,12 @@ class PdfAXRefInspection {
         }
         const result = cache.get(key);
         if (result.unknown) {
+          if (entries === latest) {
+            this.unknownHex(
+              container.offset,
+              "The compressed object could not be inspected for hexadecimal strings."
+            );
+          }
           this.note(
             id,
             "unknown",
@@ -863,6 +956,27 @@ class PdfAXRefInspection {
           );
         } else {
           const valid = result.numbers?.[row.generation] === number;
+          if (entries === latest) {
+            if (!valid) {
+              this.unknownHex(
+                container.offset,
+                "The compressed object could not be identified unambiguously."
+              );
+            }
+            for (const finding of result.hexStrings
+              ?.get(row.generation)
+              ?.values() ?? []) {
+              if (!valid) {
+                break;
+              }
+              this.note(
+                finding.id,
+                finding.status,
+                container.offset,
+                `Object ${number} 0 R, decoded byte ${finding.position}: ${finding.detail}`
+              );
+            }
+          }
           this.note(
             id,
             valid ? "pass" : "fail",

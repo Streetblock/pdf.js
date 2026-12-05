@@ -75,11 +75,18 @@ class Parser {
 
   #imageId = 0;
 
-  constructor({ lexer, xref, allowStreams = false, recoveryMode = false }) {
+  constructor({
+    lexer,
+    xref,
+    allowStreams = false,
+    recoveryMode = false,
+    inlineImageObserver = null,
+  }) {
     this.lexer = lexer;
     this.xref = xref;
     this.allowStreams = allowStreams;
     this.recoveryMode = recoveryMode;
+    this.inlineImageObserver = inlineImageObserver;
 
     this.refill();
   }
@@ -532,11 +539,18 @@ class Parser {
 
   /**
    * @param {CipherTransform | null} cipherTransform
-   * @returns {Streams}
+   * @returns {Streams | Dict}
    */
   makeInlineImage(cipherTransform) {
     const lexer = this.lexer;
     const stream = lexer.stream;
+    const inlineOffset = lexer.beginInlineImagePos - 3;
+    if (this.inlineImageObserver) {
+      if (this.insideInlineImageDictionary) {
+        throw new FormatError("Nested inline image dictionary.");
+      }
+      this.insideInlineImageDictionary = true;
+    }
 
     const dict = new Dict(this.xref);
     let dictLength;
@@ -545,11 +559,37 @@ class Parser {
         throw new FormatError("Dictionary key must be a name object");
       }
       const key = this.buf1.name;
+      if (this.inlineImageObserver && dict.has(key)) {
+        throw new FormatError("Duplicate entry in inline image dictionary.");
+      }
       this.shift();
       if (this.buf1 === EOF) {
         break;
       }
       dict.set(key, this.getObj(cipherTransform));
+    }
+    if (this.inlineImageObserver) {
+      this.insideInlineImageDictionary = false;
+      if (!isCmd(this.buf1, "ID")) {
+        throw new FormatError("Incomplete inline image dictionary.");
+      }
+      const start = stream.pos;
+      const end = this.inlineImageObserver(dict, {
+        offset: inlineOffset,
+        start,
+        stream,
+      });
+      if (!Number.isSafeInteger(end) || end <= start || end > stream.end) {
+        throw new FormatError(
+          "Inline image data boundary could not be established."
+        );
+      }
+      // The validation path consumes only the dictionary and resumes after
+      // independently bounding the image bytes. Rendering uses the normal path.
+      stream.pos = end;
+      lexer.nextChar();
+      this.refill();
+      return dict;
     }
     if (lexer.beginInlineImagePos !== -1) {
       dictLength = stream.pos - lexer.beginInlineImagePos;
@@ -950,7 +990,7 @@ function toHexDigit(ch) {
 }
 
 class Lexer {
-  constructor(stream, knownCommands = null) {
+  constructor(stream, knownCommands = null, onHexString = null) {
     this.stream = stream;
     this.nextChar();
 
@@ -969,6 +1009,7 @@ class Lexer {
     // 'fa', 'fal', 'fals'. The prefixes are not needed, if the command has no
     // other commands or literals as a prefix. The knowCommands is optional.
     this.knownCommands = knownCommands;
+    this.onHexString = onHexString;
 
     this._hexStringNumWarn = 0;
     this.beginInlineImagePos = -1;
@@ -1228,8 +1269,13 @@ class Lexer {
     const strBuf = this.strBuf;
     strBuf.length = 0;
     let ch = this.currentChar;
+    const { onHexString, stream } = this;
+    // getObj has already consumed '<' and read one look-ahead byte, if any.
+    const offset = onHexString ? stream.pos - (ch < 0 ? 1 : 2) : 0;
     let firstDigit = -1,
-      digit = -1;
+      digit = -1,
+      count = 0,
+      invalidOffset = null;
     this._hexStringNumWarn = 0;
 
     while (true) {
@@ -1244,6 +1290,12 @@ class Lexer {
         continue;
       } else {
         digit = toHexDigit(ch);
+        if (onHexString) {
+          count++;
+          if (digit === -1) {
+            invalidOffset ??= stream.pos - 1;
+          }
+        }
         if (digit === -1) {
           this._hexStringWarn(ch);
         } else if (firstDigit === -1) {
@@ -1255,6 +1307,7 @@ class Lexer {
         ch = this.nextChar();
       }
     }
+    onHexString?.({ offset, count, invalidOffset, complete: ch === 0x3e });
 
     // According to the PDF spec, section "7.3.4.3 Hexadecimal Strings":
     //  "If the final digit of a hexadecimal string is missing—that is, if there

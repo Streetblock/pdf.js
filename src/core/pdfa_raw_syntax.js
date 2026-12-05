@@ -15,6 +15,8 @@
 
 import { bytesToString } from "../shared/util.js";
 
+const HEX_STRING_RULES = ["6.1.6-1", "6.1.6-2"];
+
 function isWhite(byte) {
   return (
     byte === 0 ||
@@ -62,4 +64,46 @@ function skipWhite(bytes, offset, limit) {
   return offset;
 }
 
-export { eolSize, hasToken, isWhite, skipWhite };
+function inspectPdfAHexString(
+  { offset, count, invalidOffset, complete },
+  note
+) {
+  const [even, alphabet] = HEX_STRING_RULES;
+  if (!complete) {
+    for (const id of HEX_STRING_RULES) {
+      note(
+        id,
+        "unknown",
+        offset,
+        "The hexadecimal string has no confirmed closing delimiter."
+      );
+    }
+    return;
+  }
+  const odd = count % 2 !== 0;
+  note(
+    even,
+    odd ? "fail" : "pass",
+    offset,
+    odd
+      ? `Hexadecimal string contains ${count} non-whitespace bytes; an even number is required.`
+      : "Even number of non-whitespace bytes in the hexadecimal string."
+  );
+  note(
+    alphabet,
+    invalidOffset === null ? "pass" : "fail",
+    invalidOffset ?? offset,
+    invalidOffset === null
+      ? "The hexadecimal string contains only hexadecimal digits and PDF whitespace."
+      : "The hexadecimal string contains a byte outside the hexadecimal alphabet and PDF whitespace."
+  );
+}
+
+export {
+  eolSize,
+  hasToken,
+  HEX_STRING_RULES,
+  inspectPdfAHexString,
+  isWhite,
+  skipWhite,
+};

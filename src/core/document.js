@@ -67,6 +67,7 @@ import { calculateMD5 } from "./calculate_md5.js";
 import { Catalog } from "./catalog.js";
 import { clearGlobalCaches } from "./cleanup_helper.js";
 import { DatasetReader } from "./dataset_reader.js";
+import { inspectPdfAContent } from "./pdfa_content_inspection.js";
 import { inspectPdfADocument } from "./pdfa_document_inspection.js";
 import { inspectPdfAEmbeddedFiles } from "./pdfa_embedded_file_inspection.js";
 import { inspectPdfAFonts } from "./pdfa_font_inspection.js";
@@ -1179,6 +1180,7 @@ class PDFDocument {
       pdfXRef: trusted ? this.xref : null,
     });
     const document = inspectPdfADocument(this.xref, trusted);
+    const content = inspectPdfAContent(this.xref, trusted);
     const metadata = inspectPdfAMetadata(this.xref, trusted);
     const embeddedFiles = inspectPdfAEmbeddedFiles(this.xref, trusted);
     const fonts = await inspectPdfAFonts(this.xref, trusted);
@@ -1193,6 +1195,7 @@ class PDFDocument {
         trailer: null,
         xref,
         document,
+        content,
         metadata,
         embeddedFiles,
         fonts,
@@ -1227,6 +1230,7 @@ class PDFDocument {
       trailer: { id, hasEncrypt: trailer.has("Encrypt") },
       xref,
       document,
+      content,
       metadata,
       embeddedFiles,
       fonts,
