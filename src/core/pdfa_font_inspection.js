@@ -761,7 +761,7 @@ class PdfAFontInspection {
   }
 
   showUnicode(code, unicode, path) {
-    if (unicode?.map?.mapped.has(code)) {
+    if (unicode?.map?.lookup(code) !== undefined) {
       this.note(
         UNICODE,
         "pass",
