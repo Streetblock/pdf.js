@@ -104,6 +104,7 @@ export {
   hasToken,
   HEX_STRING_RULES,
   inspectPdfAHexString,
+  isDelimiter,
   isWhite,
   skipWhite,
 };

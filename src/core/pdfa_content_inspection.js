@@ -22,9 +22,11 @@ import {
 } from "./pdfa_object_inspection.js";
 import { BaseStream } from "./base_stream.js";
 import { inspectPdfAInlineImageFilters } from "./pdfa_inline_image_inspection.js";
+import { SCALAR_RULES } from "./pdfa_scalar_inspection.js";
 
 const INLINE_FILTER = "6.1.10-1";
-const IDS = [...HEX_STRING_RULES, INLINE_FILTER];
+const TOKEN_RULES = [...HEX_STRING_RULES, ...SCALAR_RULES];
+const IDS = [...TOKEN_RULES, INLINE_FILTER];
 const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
 const MAX_DEPTH = 64;
 const MAX_VISITS = 32_768;
@@ -334,11 +336,15 @@ class PdfAContentInspection {
         offset += bytes.length;
       }
     }
-    const scanned = inspectPdfAInlineImageFilters(data, this.tokens, token => {
-      inspectPdfAHexString(token, (id, status, offset, detail) => {
-        this.note(id, status, `${path}, dekodiertes Byte ${offset}`, detail);
-      });
-    });
+    const noteToken = (id, status, offset, detail) => {
+      this.note(id, status, `${path}, dekodiertes Byte ${offset}`, detail);
+    };
+    const scanned = inspectPdfAInlineImageFilters(
+      data,
+      this.tokens,
+      token => inspectPdfAHexString(token, noteToken),
+      noteToken
+    );
     this.tokens -= scanned.tokens;
     this.counts.inlineImages += scanned.images;
     const { id, status, detail, offset } = scanned.finding;
@@ -350,9 +356,9 @@ class PdfAContentInspection {
     );
     if (!scanned.complete) {
       this.unknown(
-        HEX_STRING_RULES,
+        TOKEN_RULES,
         path,
-        "The content stream could not be fully tokenized for hexadecimal strings."
+        "The content stream could not be fully tokenized."
       );
     }
   }

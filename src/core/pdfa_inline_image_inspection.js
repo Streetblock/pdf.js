@@ -14,8 +14,9 @@
  */
 
 import { Cmd, EOF, isName, Name, Ref } from "./primitives.js";
-import { Lexer, Parser } from "./parser.js";
 import { EvaluatorPreprocessor } from "./evaluator.js";
+import { Parser } from "./parser.js";
+import { PdfAScalarLexer } from "./pdfa_scalar_inspection.js";
 import { Stream } from "./stream.js";
 
 const INLINE_IMAGE_FILTER_RULE = "6.1.10-1";
@@ -307,7 +308,8 @@ function endInlineImage(dict, bytes, start) {
 function inspectPdfAInlineImageFilters(
   bytes,
   remainingTokens = MAX_TOKENS,
-  onHexString = null
+  onHexString = null,
+  onScalarFinding = null
 ) {
   let tokens = 0,
     images = 0,
@@ -318,10 +320,11 @@ function inspectPdfAInlineImageFilters(
     failure;
   try {
     const parser = new Parser({
-      lexer: new Lexer(
+      lexer: new PdfAScalarLexer(
         new Stream(bytes),
         EvaluatorPreprocessor.opMap,
-        onHexString
+        onHexString,
+        onScalarFinding
       ),
       xref: null,
       inlineImageObserver(dict, { offset, start }) {
