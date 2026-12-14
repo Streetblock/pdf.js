@@ -447,7 +447,7 @@ class WorkerMessageHandler {
     });
 
     handler.on("GetPdfAFileInspection", function () {
-      return pdfManager.ensureDoc("getPdfAFileInspection");
+      return pdfManager.ensureDoc("getPdfAFileInspection", [handler]);
     });
 
     handler.on("GetAttachments", function () {

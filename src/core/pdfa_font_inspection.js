@@ -14,6 +14,11 @@
  */
 
 import {
+  adobeCidUnicodeSupplement,
+  readAdobeCidUnicodeTable,
+  readPdfAUnicodeMap,
+} from "./pdfa_unicode_inspection.js";
+import {
   CIRCULAR_REF,
   Cmd,
   Dict,
@@ -23,6 +28,10 @@ import {
   Ref,
 } from "./primitives.js";
 import { Lexer, Parser } from "./parser.js";
+import {
+  readPdfAEncodingCMap,
+  readPdfANamedEncodingCMap,
+} from "./pdfa_encoding_inspection.js";
 import { BaseStream } from "./base_stream.js";
 import { EvaluatorPreprocessor } from "./evaluator.js";
 import { FlateStream } from "./flate_stream.js";
@@ -31,8 +40,6 @@ import { getEncoding } from "./encodings.js";
 import { isAdobeGlyphName } from "./glyphlist.js";
 import { MissingDataException } from "./core_utils.js";
 import { readFlate } from "./pdfa_xref_inspection.js";
-import { readPdfAEncodingCMap } from "./pdfa_encoding_inspection.js";
-import { readPdfAUnicodeMap } from "./pdfa_unicode_inspection.js";
 import { resolvePdfAObject } from "./pdfa_object_inspection.js";
 import { Stream } from "./stream.js";
 
@@ -61,10 +68,14 @@ const UNICODE_ENCODINGS = new Set([
   "MacExpertEncoding",
   "WinAnsiEncoding",
 ]);
-const ADOBE_COLLECTIONS = new Set(["GB1", "CNS1", "Japan1", "Korea1"]);
-
 function absent(value) {
   return value === null || value === undefined;
+}
+
+function sameCidCollection(first, second) {
+  return (
+    first.registry === second?.registry && first.ordering === second?.ordering
+  );
 }
 
 function sfntSignature(bytes) {
@@ -134,9 +145,10 @@ function trueTypeGlyphCount(bytes) {
 }
 
 class PdfAFontInspection {
-  constructor(xref, usedGlyphs) {
+  constructor(xref, usedGlyphs, fetchBuiltInCMap) {
     this.xref = xref;
     this.usedGlyphs = usedGlyphs;
+    this.fetchBuiltInCMap = fetchBuiltInCMap;
     this.checks = new Map();
     this.pageNodes = new Set();
     this.activeStreams = new Set();
@@ -144,6 +156,8 @@ class PdfAFontInspection {
     this.unicodeStreams = { decoded: new Map(), remaining: UNICODE_BYTES };
     this.unicodeMaps = new Map();
     this.encodingMaps = new Map();
+    this.namedEncodingMaps = new Map();
+    this.cidUnicodeTables = new Map();
     this.fonts = new Map();
     this.visits = 0;
     this.operators = 0;
@@ -595,6 +609,48 @@ class PdfAFontInspection {
     return result;
   }
 
+  cidSystemInfo(dict) {
+    if (!(dict instanceof Dict)) {
+      return UNKNOWN;
+    }
+    const system = this.field(dict, "CIDSystemInfo");
+    if (absent(system)) {
+      return null;
+    }
+    if (!(system instanceof Dict)) {
+      return UNKNOWN;
+    }
+    const registry = this.field(system, "Registry");
+    const ordering = this.field(system, "Ordering");
+    const supplement = this.field(system, "Supplement");
+    return typeof registry === "string" && typeof ordering === "string"
+      ? { registry, ordering, supplement }
+      : UNKNOWN;
+  }
+
+  namedEncoding(name) {
+    // Unknown names come from the PDF. Cache the resolved built-ins only.
+    if (this.namedEncodingMaps.has(name)) {
+      return this.namedEncodingMaps.get(name);
+    }
+    return readPdfANamedEncodingCMap(name, this.fetchBuiltInCMap).then(map => {
+      if (map) {
+        this.namedEncodingMaps.set(name, map);
+      }
+      return map;
+    });
+  }
+
+  cidUnicodeTable(ordering) {
+    if (!this.cidUnicodeTables.has(ordering)) {
+      this.cidUnicodeTables.set(
+        ordering,
+        readAdobeCidUnicodeTable(ordering, this.fetchBuiltInCMap)
+      );
+    }
+    return this.cidUnicodeTables.get(ordering);
+  }
+
   async cmap(stream, parse, cache, ancestors = new Set()) {
     if (
       !(stream instanceof BaseStream) ||
@@ -615,13 +671,19 @@ class PdfAFontInspection {
         ? cached
         : null;
     }
-    const parentStream = resolvePdfAObject(
-      this.xref,
-      stream.dict.getRaw("UseCMap")
-    );
+    const isEncoding = parse === readPdfAEncodingCMap;
+    const parentStream = this.field(stream.dict, "UseCMap");
     let parent = null;
     let parentName = null;
-    if (!absent(parentStream)) {
+    if (parentStream instanceof Name && isEncoding) {
+      const { name } = parentStream;
+      const map = await this.namedEncoding(name);
+      if (!map || ancestors.size >= MAX_USE_CMAP_DEPTH) {
+        return null;
+      }
+      parent = { map, depth: 0 };
+      parentName = name;
+    } else if (!absent(parentStream)) {
       ancestors.add(identity);
       parent = await this.cmap(parentStream, parse, cache, ancestors);
       if (!parent) {
@@ -654,19 +716,33 @@ class PdfAFontInspection {
     const bytes = supported && (await this.bytes(stream, this.unicodeStreams));
     const map = bytes && parse(bytes, parent?.map, parentName);
     const result = map ? { map, depth: parent ? parent.depth + 1 : 0 } : null;
+    if (result && isEncoding) {
+      const system = this.cidSystemInfo(stream.dict);
+      const inherited = parent?.cidSystem;
+      const { declaredCidSystem } = map;
+      result.cidDeclarationUnverified =
+        parent?.cidDeclarationUnverified ||
+        declaredCidSystem === null ||
+        (declaredCidSystem &&
+          (!sameCidCollection(declaredCidSystem, system) ||
+            declaredCidSystem.supplement !== system.supplement));
+      result.cidSystem =
+        system === UNKNOWN ||
+        inherited === UNKNOWN ||
+        (system && inherited && !sameCidCollection(system, inherited))
+          ? UNKNOWN
+          : (system ?? inherited);
+    }
     cache.set(identity, result);
     return result;
   }
 
-  async unicodeInfo(font, descendant, width) {
-    const system =
-      descendant instanceof Dict && this.field(descendant, "CIDSystemInfo");
-    const registry = system instanceof Dict && this.field(system, "Registry");
-    const ordering = system instanceof Dict && this.field(system, "Ordering");
+  async unicodeInfo(font, cidSystem, width) {
     const needsExplicitMap =
-      typeof registry === "string" &&
-      typeof ordering === "string" &&
-      !(registry === "Adobe" && ADOBE_COLLECTIONS.has(ordering));
+      cidSystem &&
+      cidSystem !== UNKNOWN &&
+      (cidSystem.registry !== "Adobe" ||
+        adobeCidUnicodeSupplement(cidSystem.ordering) === undefined);
     const stream = resolvePdfAObject(this.xref, font.getRaw("ToUnicode"));
     if (absent(stream)) {
       return { map: null, needsExplicitMap };
@@ -693,7 +769,11 @@ class PdfAFontInspection {
       identity = false,
       encodingMap = null,
       cidMap = UNKNOWN,
-      encodingInfo = null;
+      encodingInfo = null,
+      cidSystem = null,
+      cidSystemConflict = false,
+      cidUnicode = null,
+      cidUnicodeComplete = false;
     if (composite) {
       const descendants = this.field(font, "DescendantFonts");
       target =
@@ -703,13 +783,43 @@ class PdfAFontInspection {
       const encoding = this.field(font, "Encoding");
       identity =
         isName(encoding, "Identity-H") || isName(encoding, "Identity-V");
-      if (!identity && encoding instanceof BaseStream) {
+      cidSystem = this.cidSystemInfo(target);
+      let encodingSystem = null;
+      let cidDeclarationUnverified = false;
+      if (!identity && encoding instanceof Name) {
+        encodingMap = await this.namedEncoding(encoding.name);
+      } else if (encoding instanceof BaseStream) {
         const result = await this.cmap(
           encoding,
           readPdfAEncodingCMap,
           this.encodingMaps
         );
         encodingMap = result?.map ?? null;
+        encodingSystem = result?.cidSystem ?? null;
+        cidDeclarationUnverified = result?.cidDeclarationUnverified ?? false;
+      }
+      const namedOrdering = encodingMap?.ordering;
+      cidSystemConflict =
+        encodingSystem === UNKNOWN ||
+        (encodingSystem && !sameCidCollection(encodingSystem, cidSystem)) ||
+        (namedOrdering &&
+          (cidSystem?.registry !== "Adobe" ||
+            cidSystem.ordering !== namedOrdering));
+      // ISO 32000-1, 9.10.2: resolve real CIDs in the matching Adobe
+      // collection. Identity mappings use the descendant's CIDSystemInfo.
+      const supplement =
+        cidSystem?.registry === "Adobe" &&
+        adobeCidUnicodeSupplement(cidSystem.ordering);
+      if (
+        !cidSystemConflict &&
+        !cidDeclarationUnverified &&
+        (identity || namedOrdering || encodingSystem) &&
+        Number.isInteger(supplement) &&
+        Number.isInteger(cidSystem.supplement) &&
+        cidSystem.supplement >= 0
+      ) {
+        cidUnicode = await this.cidUnicodeTable(cidSystem.ordering);
+        cidUnicodeComplete = cidSystem.supplement <= supplement;
       }
       if (
         (identity || encodingMap) &&
@@ -737,7 +847,11 @@ class PdfAFontInspection {
     if (simple) {
       unicode = await this.unicodeInfo(font, null, 1);
     } else if (identity || encodingMap) {
-      unicode = await this.unicodeInfo(font, target, identity ? 2 : 0);
+      unicode = await this.unicodeInfo(
+        font,
+        cidSystemConflict ? null : cidSystem,
+        identity ? 2 : 0
+      );
     }
     const descriptor =
       isName(type, "TrueType") && this.field(font, "FontDescriptor");
@@ -754,6 +868,9 @@ class PdfAFontInspection {
       cidMap,
       encodingInfo,
       unicode,
+      cidSystemConflict,
+      cidUnicode,
+      cidUnicodeComplete,
       nonSymbolic,
       program: null,
     };
@@ -888,8 +1005,15 @@ class PdfAFontInspection {
     }
   }
 
-  showUnicode(code, length, info, path) {
-    const { unicode, encodingInfo, type, nonSymbolic } = info;
+  showUnicode(code, length, cid, info, path) {
+    const {
+      unicode,
+      encodingInfo,
+      type,
+      nonSymbolic,
+      cidUnicode,
+      cidUnicodeComplete,
+    } = info;
     const mapped = unicode?.map?.lookup(code, length);
     if (mapped !== undefined) {
       this.note(
@@ -932,16 +1056,20 @@ class PdfAFontInspection {
       declared &&
       (encodingInfo.predefined || glyphListApplies || nonSymbolic) &&
       isAdobeGlyphName(name);
+    const cidValue = cid !== undefined ? cidUnicode?.(cid) : undefined;
     const missing =
       unicode.needsExplicitMap ||
+      (cidUnicode && cidUnicodeComplete && cidValue === undefined) ||
       (declared &&
         (glyphListApplies || (encodingInfo.predefined && !nonSymbolic)));
-    if (fallback) {
+    if (fallback || cidValue) {
       this.note(
         UNICODE,
         "pass",
         path,
-        "The original font encoding maps the used code through a known glyph name."
+        fallback
+          ? "The original font encoding maps the used code through a known glyph name."
+          : "The original character code maps to Unicode through its Adobe CID collection."
       );
       this.note(
         UNICODE_VALUE,
@@ -961,6 +1089,18 @@ class PdfAFontInspection {
         "pass",
         path,
         "The forbidden Unicode value check has no destination for this source code."
+      );
+    } else if (cidUnicode) {
+      this.unknown(
+        path,
+        "The available Adobe CID table could not establish a Unicode value for this used source code.",
+        [UNICODE]
+      );
+      this.note(
+        UNICODE_VALUE,
+        "pass",
+        path,
+        "The used code has no explicit ToUnicode value to check."
       );
     } else {
       this.unknown(
@@ -1140,9 +1280,9 @@ class PdfAFontInspection {
         }
         const { code, length, cid } = encoded;
         i += length;
-        this.showUnicode(code, length, info, path);
+        this.showUnicode(code, length, info.identity ? code : cid, info, path);
         if (composite) {
-          if (info.identity || cid !== undefined) {
+          if (!info.cidSystemConflict && (info.identity || cid !== undefined)) {
             this.showCid(info.identity ? code : cid, info, program, path);
           } else {
             this.unknown(
@@ -1204,8 +1344,8 @@ class PdfAFontInspection {
   }
 }
 
-async function inspectPdfAFonts(xref, trusted, usedGlyphs = null) {
-  const inspection = new PdfAFontInspection(xref, usedGlyphs);
+async function inspectPdfAFonts(xref, trusted, usedGlyphs, fetchBuiltInCMap) {
+  const inspection = new PdfAFontInspection(xref, usedGlyphs, fetchBuiltInCMap);
   if (!trusted || xref.encrypt) {
     inspection.unknown(
       "/Root",

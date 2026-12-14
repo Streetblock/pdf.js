@@ -219,7 +219,7 @@ class BinaryCMapReader {
         case 2: // cidchar
           stream.readHex(char, dataSize);
           code = stream.readNumber();
-          cMap.mapOne(hexToInt(char, dataSize), code);
+          cMap.mapOne(hexToInt(char, dataSize), code, dataSize + 1);
           for (let i = 1; i < subitemsCount; i++) {
             incHex(char, dataSize);
             if (!sequence) {
@@ -227,7 +227,7 @@ class BinaryCMapReader {
               addHex(char, tmp, dataSize);
             }
             code = stream.readSigned() + (code + 1);
-            cMap.mapOne(hexToInt(char, dataSize), code);
+            cMap.mapOne(hexToInt(char, dataSize), code, dataSize + 1);
           }
           break;
         case 3: // cidrange
@@ -238,7 +238,8 @@ class BinaryCMapReader {
           cMap.mapCidRange(
             hexToInt(start, dataSize),
             hexToInt(end, dataSize),
-            code
+            code,
+            dataSize + 1
           );
           for (let i = 1; i < subitemsCount; i++) {
             incHex(end, dataSize);
@@ -254,7 +255,8 @@ class BinaryCMapReader {
             cMap.mapCidRange(
               hexToInt(start, dataSize),
               hexToInt(end, dataSize),
-              code
+              code,
+              dataSize + 1
             );
           }
           break;

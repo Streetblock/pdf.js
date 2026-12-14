@@ -21,9 +21,65 @@ import {
   readCMapRange,
   tokenizeCMap,
 } from "./pdfa_encoding_inspection.js";
+import { CMapFactory } from "./cmap.js";
+import { Name } from "./primitives.js";
 
 const MAX_DESTINATION_BYTES = 512;
 const utf16 = new TextDecoder("utf-16be", { fatal: true, ignoreBOM: true });
+// Latest supplements covered by the PDF.js Adobe UCS2 resources. An absent
+// entry in a newer supplement is inconclusive with these tables.
+const CID_UNICODE_SUPPLEMENTS = new Map([
+  ["GB1", 5],
+  ["CNS1", 6],
+  ["Japan1", 6],
+  ["Korea1", 2],
+]);
+
+function adobeCidUnicodeSupplement(ordering) {
+  return CID_UNICODE_SUPPLEMENTS.get(ordering);
+}
+
+async function readAdobeCidUnicodeTable(ordering, fetchBuiltInCMap) {
+  if (!CID_UNICODE_SUPPLEMENTS.has(ordering) || !fetchBuiltInCMap) {
+    return null;
+  }
+  try {
+    const cmap = await CMapFactory.create({
+      encoding: Name.get(`Adobe-${ordering}-UCS2`),
+      fetchBuiltInCMap,
+    });
+    if (
+      cmap.numCodespaceRanges !== 1 ||
+      cmap.codespaceRanges[1]?.[0] !== 0 ||
+      cmap.codespaceRanges[1]?.[1] !== 0xffff ||
+      !cmap.length
+    ) {
+      return null;
+    }
+    return cid => {
+      const bytes = cmap.lookup(cid);
+      if (bytes === undefined) {
+        return undefined;
+      }
+      if (
+        typeof bytes !== "string" ||
+        !bytes.length ||
+        bytes.length % 2 ||
+        bytes.length > MAX_DESTINATION_BYTES
+      ) {
+        return null;
+      }
+      try {
+        return utf16.decode(Uint8Array.from(bytes, byte => byte.charCodeAt(0)));
+      } catch {
+        return null;
+      }
+    };
+  } catch {
+    // Missing local assets leave the fallback unverified.
+    return null;
+  }
+}
 
 function hex(token) {
   return /^<[\da-f\0\t\n\f\r ]+>$/i.test(token ?? "")
@@ -331,4 +387,8 @@ function readPdfAUnicodeMap(bytes, parent = null, parentName = null) {
   };
 }
 
-export { readPdfAUnicodeMap };
+export {
+  adobeCidUnicodeSupplement,
+  readAdobeCidUnicodeTable,
+  readPdfAUnicodeMap,
+};

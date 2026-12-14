@@ -219,6 +219,36 @@ class TimeSlotManager {
   }
 }
 
+async function fetchBuiltInCMap(name, { builtInCMapCache, options, handler }) {
+  const cachedData = builtInCMapCache.get(name);
+  if (cachedData) {
+    return cachedData;
+  }
+  let data;
+
+  if (options.useWorkerFetch) {
+    // Only compressed CMaps are (currently) supported here.
+    data = {
+      cMapData: await fetchBinaryData(`${options.cMapUrl}${name}.bcmap`),
+      isCompressed: true,
+    };
+  } else {
+    if (typeof PDFJSDev !== "undefined" && PDFJSDev.test("MOZCENTRAL")) {
+      throw new Error("Only worker-thread fetching supported.");
+    }
+    // Get the data on the main-thread instead.
+    data = {
+      cMapData: await handler.sendWithPromise("FetchBinaryData", {
+        kind: "cMapUrl",
+        filename: `${name}${options.cMapPacked ? ".bcmap" : ""}`,
+      }),
+      isCompressed: options.cMapPacked,
+    };
+  }
+  builtInCMapCache.set(name, data);
+  return data;
+}
+
 class PartialEvaluator {
   constructor({
     xref,
@@ -388,36 +418,8 @@ class PartialEvaluator {
     return false;
   }
 
-  async fetchBuiltInCMap(name) {
-    const cachedData = this.builtInCMapCache.get(name);
-    if (cachedData) {
-      return cachedData;
-    }
-    let data;
-
-    if (this.options.useWorkerFetch) {
-      // Only compressed CMaps are (currently) supported here.
-      data = {
-        cMapData: await fetchBinaryData(`${this.options.cMapUrl}${name}.bcmap`),
-        isCompressed: true,
-      };
-    } else {
-      if (typeof PDFJSDev !== "undefined" && PDFJSDev.test("MOZCENTRAL")) {
-        throw new Error("Only worker-thread fetching supported.");
-      }
-      // Get the data on the main-thread instead.
-      data = {
-        cMapData: await this.handler.sendWithPromise("FetchBinaryData", {
-          kind: "cMapUrl",
-          filename: `${name}${this.options.cMapPacked ? ".bcmap" : ""}`,
-        }),
-        isCompressed: this.options.cMapPacked,
-      };
-    }
-    // Cache the CMap data, to avoid fetching it repeatedly.
-    this.builtInCMapCache.set(name, data);
-
-    return data;
+  fetchBuiltInCMap(name) {
+    return fetchBuiltInCMap(name, this);
   }
 
   async fetchStandardFontData(name) {
@@ -5514,4 +5516,4 @@ class EvaluatorPreprocessor {
   }
 }
 
-export { EvaluatorPreprocessor, PartialEvaluator };
+export { EvaluatorPreprocessor, fetchBuiltInCMap, PartialEvaluator };

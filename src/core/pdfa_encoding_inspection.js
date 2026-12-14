@@ -13,13 +13,17 @@
  * limitations under the License.
  */
 
-import { bytesToString } from "../shared/util.js";
+import { bytesToString, FormatError } from "../shared/util.js";
+import { BinaryCMapReader } from "./binary_cmap.js";
+import { getBuiltInCMapOrdering } from "./cmap.js";
 
 const MAX_TOKENS = 20_000;
 const MAX_CODESPACES = 128;
 const MAX_CID = 65_535;
 const MAX_CACHED_CODES = 4096;
 const MAX_CID_LOOKUPS = 2_000_000;
+const MAX_NAMED_PARENT_DEPTH = 8;
+const MAX_PACKED_CMAP_BYTES = 1024 * 1024;
 const CMAP_SECTIONS = new Set([
   "begincodespacerange",
   "begincidchar",
@@ -115,7 +119,7 @@ function sourceOffset(code, { low, high, length }) {
   return offset;
 }
 
-function makeEncodingLookup(codespaces, mappings, parent, name) {
+function makeEncodingLookup(codespaces, mappings, parent, name, ordering) {
   const spacesByLength = [[], [], [], []];
   for (const space of codespaces) {
     spacesByLength[space.length - 1].push(space);
@@ -163,14 +167,24 @@ function makeEncodingLookup(codespaces, mappings, parent, name) {
       if (winner && entry.index < winner.index) {
         break;
       }
-      if (codeInCMapRange(code, entry)) {
+      if (
+        entry.linear
+          ? code >= entry.low && code <= entry.high
+          : codeInCMapRange(code, entry)
+      ) {
         winner = entry;
         break;
       }
     }
-    const cid = winner
-      ? winner.cid + sourceOffset(code, winner)
-      : parent?.lookupCid(code, length);
+    let cid;
+    if (winner) {
+      const offset = winner.linear
+        ? code - winner.low
+        : sourceOffset(code, winner);
+      cid = winner.cid + offset;
+    } else {
+      cid = parent?.lookupCid(code, length);
+    }
     if (cache.size < MAX_CACHED_CODES) {
       cache.set(key, cid);
     }
@@ -179,6 +193,7 @@ function makeEncodingLookup(codespaces, mappings, parent, name) {
   return {
     codespaces,
     name,
+    ordering,
     lookupCid,
     readCode(text, offset) {
       let code = 0;
@@ -206,6 +221,41 @@ function makeEncodingLookup(codespaces, mappings, parent, name) {
 
 // Inspect the embedded CMap as data rather than executing a PostScript
 // program or asking PDF.js to recover missing glyph codes.
+function readCMapCidSystemInfo(tokens, start, end) {
+  const literal = tokens[start] === "<<";
+  const dictionary =
+    tokens[start + 1] === "dict" &&
+    tokens[start + 2] === "dup" &&
+    tokens[start + 3] === "begin";
+  if (!literal && !dictionary) {
+    return null;
+  }
+  const entries = new Map();
+  const close = tokens.indexOf(literal ? ">>" : "end", start);
+  if (close === -1 || close >= end) {
+    return null;
+  }
+  for (let i = start + (literal ? 1 : 4); i < close; i += literal ? 2 : 3) {
+    const key = tokens[i];
+    if (
+      i + 1 >= close ||
+      entries.has(key) ||
+      (!literal && tokens[i + 2] !== "def")
+    ) {
+      return null;
+    }
+    entries.set(key, tokens[i + 1]);
+  }
+  const registry = /^\(([\w.-]+)\)$/.exec(entries.get("/Registry"))?.[1];
+  const ordering = /^\(([\w.-]+)\)$/.exec(entries.get("/Ordering"))?.[1];
+  const supplement = /^\d+$/.test(entries.get("/Supplement"))
+    ? Number(entries.get("/Supplement"))
+    : NaN;
+  return registry && ordering && Number.isSafeInteger(supplement)
+    ? { registry, ordering, supplement }
+    : null;
+}
+
 function readPdfAEncodingCMap(bytes, parent = null, parentName = null) {
   const tokens = tokenizeCMap(bytes);
   const start = tokens?.indexOf("begincmap") ?? -1;
@@ -222,6 +272,7 @@ function readPdfAEncodingCMap(bytes, parent = null, parentName = null) {
   const codespaces = [];
   const literalEnds = [];
   let name = null;
+  let declaredCidSystem;
   let usesParent = false;
   let seenSection = false;
   let seenMapping = false;
@@ -233,6 +284,11 @@ function readPdfAEncodingCMap(bytes, parent = null, parentName = null) {
       if (literalEnds.pop() !== token) {
         return null;
       }
+    } else if (token === "/CIDSystemInfo" && !literalEnds.length) {
+      declaredCidSystem =
+        declaredCidSystem === undefined
+          ? readCMapCidSystemInfo(tokens, i + 1, end)
+          : null;
     } else if (token === "/CMapName" && tokens[i + 2] === "def") {
       const declared = readCMapName(tokens[i + 1]);
       if (literalEnds.length || name || !declared) {
@@ -336,7 +392,113 @@ function readPdfAEncodingCMap(bytes, parent = null, parentName = null) {
   ) {
     return null;
   }
-  return makeEncodingLookup(effective, mappings, parent, name);
+  const lookup = makeEncodingLookup(
+    effective,
+    mappings,
+    parent,
+    name,
+    parent?.ordering ?? null
+  );
+  lookup.declaredCidSystem = declaredCidSystem;
+  return lookup;
+}
+
+// The packed reader preserves the encoded source width. The general CMap
+// lookup used for rendering stores only numeric keys and can lose that width.
+async function readPdfANamedEncodingCMap(
+  name,
+  fetchBuiltInCMap,
+  ancestors = new Set()
+) {
+  if (name === "Identity-H" || name === "Identity-V") {
+    const identity = { low: 0, high: MAX_CID, length: 2 };
+    return makeEncodingLookup(
+      [identity],
+      [{ ...identity, cid: 0 }],
+      null,
+      name,
+      null
+    );
+  }
+  const ordering = getBuiltInCMapOrdering(name);
+  if (
+    !ordering ||
+    !fetchBuiltInCMap ||
+    ancestors.has(name) ||
+    ancestors.size >= MAX_NAMED_PARENT_DEPTH
+  ) {
+    return null;
+  }
+  try {
+    const { cMapData, isCompressed } = await fetchBuiltInCMap(name);
+    if (
+      !isCompressed ||
+      !(cMapData instanceof Uint8Array) ||
+      cMapData.length < 2 ||
+      cMapData.length > MAX_PACKED_CMAP_BYTES
+    ) {
+      return null;
+    }
+    const codespaces = [];
+    const mappings = [];
+    const collector = {
+      addCodespaceRange(length, low, high) {
+        const range = { low, high, length };
+        if (
+          length < 1 ||
+          length > 4 ||
+          !codeInCMapRange(low, range) ||
+          codespaces.length >= MAX_CODESPACES ||
+          codespaces.some(previous => cmapRangesOverlap(previous, range))
+        ) {
+          throw new FormatError("Invalid packed Encoding CMap codespace.");
+        }
+        codespaces.push(range);
+      },
+      mapCidRange(low, high, cid, length) {
+        if (
+          !Number.isInteger(cid) ||
+          length < 1 ||
+          length > 4 ||
+          high < low ||
+          cid < 0 ||
+          cid + high - low > MAX_CID
+        ) {
+          throw new FormatError("Invalid packed Encoding CMap CID mapping.");
+        }
+        // The compressor writes numeric runs, which can span byte boundaries.
+        mappings.push({ low, high, length, cid, linear: true });
+      },
+      mapOne(code, cid, length) {
+        this.mapCidRange(code, code, cid, length);
+      },
+      mapBfRange() {
+        throw new FormatError("Unexpected Unicode range in an Encoding CMap.");
+      },
+    };
+    let parentName = null;
+    await new BinaryCMapReader().process(cMapData, collector, base => {
+      parentName = base;
+    });
+    let parent = null;
+    if (parentName !== null) {
+      ancestors.add(name);
+      parent = await readPdfANamedEncodingCMap(
+        parentName,
+        fetchBuiltInCMap,
+        ancestors
+      );
+      if (!parent || parent.ordering !== ordering) {
+        return null;
+      }
+    }
+    const effective = codespaces.length ? codespaces : parent?.codespaces;
+    return effective
+      ? makeEncodingLookup(effective, mappings, parent, name, ordering)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 export {
@@ -346,5 +508,6 @@ export {
   readCMapName,
   readCMapRange,
   readPdfAEncodingCMap,
+  readPdfANamedEncodingCMap,
   tokenizeCMap,
 };

@@ -59,6 +59,7 @@ import {
   RefMap,
   RefSet,
 } from "./primitives.js";
+import { fetchBuiltInCMap, PartialEvaluator } from "./evaluator.js";
 import { FunctionType, PDFFunctionFactory } from "./function.js";
 import { getXfaFontDict, getXfaFontName } from "./xfa_fonts.js";
 import { NullStream, Stream } from "./stream.js";
@@ -80,7 +81,6 @@ import { Linearization } from "./parser.js";
 import { LocalColorSpaceCache } from "./image_utils.js";
 import { ObjectLoader } from "./object_loader.js";
 import { OperatorList } from "./operator_list.js";
-import { PartialEvaluator } from "./evaluator.js";
 import { PDFImage } from "./image.js";
 import { StreamsSequenceStream } from "./decode_stream.js";
 import { stringToPDFString } from "./string_utils.js";
@@ -1163,7 +1163,7 @@ class PDFDocument {
     this.xref.setStartXRef(this.startXRef);
   }
 
-  async getPdfAFileInspection() {
+  async getPdfAFileInspection(handler) {
     const { recoveryMode, xrefSectionsComplete } = this.xref.inspectionState;
     const parser = {
       recoveryMode,
@@ -1185,7 +1185,14 @@ class PDFDocument {
     const metadata = inspectPdfAMetadata(this.xref, trusted);
     const embeddedFiles = inspectPdfAEmbeddedFiles(this.xref, trusted);
     const usedGlyphs = new Map();
-    const fonts = await inspectPdfAFonts(this.xref, trusted, usedGlyphs);
+    const cmaps = {
+      builtInCMapCache: this.catalog.builtInCMapCache,
+      options: this.pdfManager.evaluatorOptions,
+      handler,
+    };
+    const fonts = await inspectPdfAFonts(this.xref, trusted, usedGlyphs, name =>
+      fetchBuiltInCMap(name, cmaps)
+    );
     const { colors, transparency, usedForms, resourceDefaults } =
       await inspectPdfAGraphics(this.xref, trusted);
     const content = inspectPdfAContent(
