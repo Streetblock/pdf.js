@@ -29,6 +29,18 @@ const ACTION_RULES = ["6.5.1-1", "6.5.1-2"];
 const ALTERNATE_PRESENTATIONS = "6.10-1";
 const PRESENTATION_STEPS = "6.10-2";
 const DOCUMENT_REQUIREMENTS = "6.11-1";
+const BUTTON_APPEARANCE = "6.3.3-3";
+const STREAM_APPEARANCE = "6.3.3-4";
+const APPEARANCE_TYPES = [BUTTON_APPEARANCE, STREAM_APPEARANCE];
+const NEED_APPEARANCES = "6.4.1-3";
+const XFA = "6.4.2-1";
+const NEEDS_RENDERING = "6.4.2-2";
+const FORM_FIELD_RULES = [
+  "6.4.1-1",
+  "6.4.1-2",
+  ...APPEARANCE_TYPES,
+  ...ACTION_RULES,
+];
 const ANNOTATION_RULES = [
   "PDF-ANNOTATION",
   "6.3.1-1",
@@ -36,6 +48,7 @@ const ANNOTATION_RULES = [
   "6.3.2-2",
   "6.3.3-1",
   "6.3.3-2",
+  ...APPEARANCE_TYPES,
   "6.4.1-1",
 ];
 const PAGE_RULES = [
@@ -57,6 +70,9 @@ const ALL_RULES = [
   DOCUMENT_METADATA,
   "6.5.2-1",
   "6.4.1-2",
+  NEED_APPEARANCES,
+  XFA,
+  NEEDS_RENDERING,
   ALTERNATE_PRESENTATIONS,
   DOCUMENT_REQUIREMENTS,
   ...OPTIONAL_CONTENT_RULES,
@@ -269,6 +285,7 @@ class PdfADocumentInspection {
     }
     this.forbidActions("6.5.2-1", catalog, ["AA"], path);
     this.forbidEntry(DOCUMENT_REQUIREMENTS, catalog, "Requirements", path);
+    this.forbidEntry(NEEDS_RENDERING, catalog, "NeedsRendering", path);
     this.additionalActions(catalog, path);
     const open = catalog.getRaw("OpenAction");
     if (!isAbsent(open)) {
@@ -356,6 +373,7 @@ class PdfADocumentInspection {
         `PDF/A-3 prohibits /${key} here.`
       );
     }
+    return value;
   }
 
   pageNode(raw, parent, path, depth) {
@@ -669,7 +687,7 @@ class PdfADocumentInspection {
         "Annotation /Rect is not a numeric rectangle."
       );
     }
-    const appearance = this.resolve(dict.getRaw("AP"));
+    const appearance = this.resolve(dict.getRaw("AP"), true);
     const location = `${path}/AP`;
     const exempt =
       isName(subtype, "Popup") ||
@@ -696,16 +714,16 @@ class PdfADocumentInspection {
     }
     if (appearance === UNREADABLE) {
       this.unknown(
-        ["6.3.3-2"],
+        ["6.3.3-2", ...APPEARANCE_TYPES],
         location,
         "Appearance dictionary could not be resolved."
       );
     } else if (!isAbsent(appearance)) {
-      this.normalAppearance(appearance, location);
+      this.normalAppearance(appearance, dict, subtype, location);
     }
   }
 
-  normalAppearance(appearance, location) {
+  normalAppearance(appearance, annotation, subtype, location) {
     if (!(appearance instanceof Dict)) {
       this.check(
         "6.3.3-2",
@@ -715,11 +733,18 @@ class PdfADocumentInspection {
       );
       return;
     }
-    const normal = this.resolve(appearance.getRaw("N"));
+    const normalRaw = appearance.getRaw("N");
+    const normal = this.resolve(normalRaw, true);
     if (isAbsent(normal)) {
       this.check("6.3.3-2", false, location, "Appearance dictionary lacks /N.");
       return;
     }
+    this.appearanceType(
+      annotation,
+      subtype,
+      normal,
+      referenceLocation(`${location}/N`, normalRaw)
+    );
     let uncertain = normal === UNREADABLE;
     let count = 0;
     for (const [key, raw] of appearance.getRawEntries()) {
@@ -730,7 +755,7 @@ class PdfADocumentInspection {
       if (key === "N") {
         continue;
       }
-      const value = this.resolve(raw);
+      const value = this.resolve(raw, true);
       if (value === UNREADABLE) {
         uncertain = true;
       } else if (!isAbsent(value)) {
@@ -751,6 +776,146 @@ class PdfADocumentInspection {
       );
     } else {
       this.check("6.3.3-2", true, location);
+    }
+  }
+
+  widgetFieldType(widget, location) {
+    const seen = new Set();
+    let node = widget;
+    for (let depth = 0; node instanceof Dict; depth++) {
+      if (seen.has(node) || !this.take(APPEARANCE_TYPES, location, depth)) {
+        break;
+      }
+      seen.add(node);
+      const type = this.resolve(node.getRaw("FT"), true);
+      if (!isAbsent(type)) {
+        return type;
+      }
+      node = this.resolve(node.getRaw("Parent"), true);
+    }
+    return UNREADABLE;
+  }
+
+  appearanceStream(value) {
+    if (value === UNREADABLE) {
+      return UNREADABLE;
+    }
+    if (!(value instanceof BaseStream)) {
+      return false;
+    }
+    if (!(value.dict instanceof Dict)) {
+      return UNREADABLE;
+    }
+    // ISO 32000-1, 12.5.5 defines an appearance stream as a Form XObject.
+    const type = this.resolve(value.dict.getRaw("Type"), true);
+    const subtype = this.resolve(value.dict.getRaw("Subtype"), true);
+    if (
+      (type !== UNREADABLE && !isAbsent(type) && !isName(type, "XObject")) ||
+      (subtype !== UNREADABLE && !isName(subtype, "Form"))
+    ) {
+      return false;
+    }
+    return type === UNREADABLE || subtype === UNREADABLE ? UNREADABLE : true;
+  }
+
+  appearanceType(annotation, subtype, normal, location) {
+    if (!(subtype instanceof Name)) {
+      this.unknown(
+        APPEARANCE_TYPES,
+        location,
+        "The annotation subtype could not be established."
+      );
+      return;
+    }
+    const widget = isName(subtype, "Widget");
+    const field = widget && this.widgetFieldType(annotation, location);
+    if (widget && !(field instanceof Name)) {
+      this.unknown(
+        APPEARANCE_TYPES,
+        location,
+        "The widget field type could not be established from /FT and /Parent."
+      );
+      return;
+    }
+    if (isName(field, "Btn")) {
+      this.buttonAppearance(normal, location);
+      return;
+    }
+    const stream = this.appearanceStream(normal);
+    if (stream === UNREADABLE) {
+      this.unknown(
+        [STREAM_APPEARANCE],
+        location,
+        "The normal appearance stream could not be resolved."
+      );
+    } else {
+      this.check(
+        STREAM_APPEARANCE,
+        stream,
+        location,
+        "The normal appearance must be a Form XObject stream."
+      );
+    }
+  }
+
+  buttonAppearance(normal, location) {
+    if (normal === UNREADABLE) {
+      this.unknown(
+        [BUTTON_APPEARANCE],
+        location,
+        "The button appearance state dictionary could not be resolved."
+      );
+      return;
+    }
+    if (!(normal instanceof Dict)) {
+      this.check(
+        BUTTON_APPEARANCE,
+        false,
+        location,
+        "A button requires a dictionary of normal appearance states."
+      );
+      return;
+    }
+    let count = 0;
+    let incomplete = false;
+    for (const [name, raw] of normal.getRawEntries()) {
+      const path = referenceLocation(`${location}/${name.slice(0, 64)}`, raw);
+      if (!this.take([BUTTON_APPEARANCE], path, 0)) {
+        return;
+      }
+      const value = this.resolve(raw, true);
+      if (isAbsent(value)) {
+        continue;
+      }
+      const stream = this.appearanceStream(value);
+      if (stream === false) {
+        this.check(
+          BUTTON_APPEARANCE,
+          false,
+          path,
+          "Each button appearance state must be a Form XObject stream."
+        );
+        return;
+      }
+      if (stream === UNREADABLE) {
+        incomplete = true;
+      } else {
+        count++;
+      }
+    }
+    if (incomplete) {
+      this.unknown(
+        [BUTTON_APPEARANCE],
+        location,
+        "One or more button appearance states could not be resolved."
+      );
+    } else {
+      this.check(
+        BUTTON_APPEARANCE,
+        count > 0,
+        location,
+        "A button appearance dictionary must define at least one state."
+      );
     }
   }
 
@@ -1274,19 +1439,37 @@ class PdfADocumentInspection {
   }
 
   acroForm(raw, path) {
-    if (isAbsent(raw)) {
+    const form = this.resolve(raw, true);
+    if (isAbsent(form)) {
       return;
     }
-    const form = this.resolve(raw);
+    path = referenceLocation(path, raw);
     if (!(form instanceof Dict)) {
       this.unknown(
-        ["6.4.1-2", "6.4.1-1", ...ACTION_RULES],
+        [...FORM_FIELD_RULES, NEED_APPEARANCES, XFA],
         path,
         "Interactive form dictionary could not be inspected."
       );
       return;
     }
-    if (!isAbsent(form.getRaw("XFA"))) {
+    const flag = form.getRaw("NeedAppearances");
+    const flagPath = referenceLocation(`${path}/NeedAppearances`, flag);
+    const needAppearances = this.resolve(flag, true);
+    if (needAppearances === UNREADABLE) {
+      this.unknown(
+        [NEED_APPEARANCES],
+        flagPath,
+        "/NeedAppearances could not be resolved."
+      );
+    } else {
+      this.check(
+        NEED_APPEARANCES,
+        isAbsent(needAppearances) || needAppearances === false,
+        flagPath,
+        "/NeedAppearances must be absent or the Boolean false."
+      );
+    }
+    if (!isAbsent(this.forbidEntry(XFA, form, "XFA", path))) {
       this.unknown(
         ACTION_RULES,
         `${path}/XFA`,
@@ -1297,7 +1480,7 @@ class PdfADocumentInspection {
   }
 
   fields(raw, path, depth) {
-    const rules = ["6.4.1-2", "6.4.1-1", ...ACTION_RULES];
+    const rules = FORM_FIELD_RULES;
     const fields = this.resolve(raw);
     if (!Array.isArray(fields)) {
       this.unknown(
@@ -1322,7 +1505,15 @@ class PdfADocumentInspection {
         continue;
       }
       this.formFields.add(field);
-      const widget = isName(this.resolve(field.getRaw("Subtype")), "Widget");
+      const subtype = this.resolve(field.getRaw("Subtype"), true);
+      if (subtype === UNREADABLE) {
+        this.unknown(
+          ["6.4.1-1", ...APPEARANCE_TYPES],
+          location,
+          "The field subtype could not be resolved."
+        );
+      }
+      const widget = isName(subtype, "Widget");
       // Separate widget-only children are annotation dictionaries, not fields.
       if (
         !widget ||
