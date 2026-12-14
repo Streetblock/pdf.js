@@ -30,6 +30,7 @@ import { getEncoding } from "./encodings.js";
 import { MissingDataException } from "./core_utils.js";
 import { readFlate } from "./pdfa_xref_inspection.js";
 import { readIdentityUnicodeMap } from "./pdfa_unicode_inspection.js";
+import { resolvePdfAObject } from "./pdfa_object_inspection.js";
 import { Stream } from "./stream.js";
 
 const EMBEDDED = "6.2.11.4.1-1";
@@ -49,6 +50,7 @@ const MAX_GLYPHS = 500_000;
 const MAX_BYTES = 4 * 1024 * 1024;
 const TOTAL_BYTES = 16 * 1024 * 1024;
 const UNICODE_BYTES = 2 * 1024 * 1024;
+const MAX_USE_CMAP_DEPTH = 5;
 const FONT_KEYS = ["FontFile", "FontFile2", "FontFile3"];
 
 function absent(value) {
@@ -130,6 +132,7 @@ class PdfAFontInspection {
     this.activeStreams = new Set();
     this.streams = { decoded: new Map(), remaining: TOTAL_BYTES };
     this.unicodeStreams = { decoded: new Map(), remaining: UNICODE_BYTES };
+    this.unicodeMaps = new Map();
     this.fonts = new Map();
     this.visits = 0;
     this.operators = 0;
@@ -572,6 +575,69 @@ class PdfAFontInspection {
     return names;
   }
 
+  async unicodeMap(stream, ancestors = new Set()) {
+    if (
+      !(stream instanceof BaseStream) ||
+      !(stream.dict instanceof Dict) ||
+      ancestors.size > MAX_USE_CMAP_DEPTH
+    ) {
+      return null;
+    }
+    // XRef may fetch a fresh stream instance each time. Use the original
+    // object identity to detect cycles and reuse verified shared parents.
+    const identity = stream.dict.objId || stream;
+    if (ancestors.has(identity)) {
+      return null;
+    }
+    if (this.unicodeMaps.has(identity)) {
+      const cached = this.unicodeMaps.get(identity);
+      return cached && ancestors.size + cached.depth <= MAX_USE_CMAP_DEPTH
+        ? cached
+        : null;
+    }
+    const parentStream = resolvePdfAObject(
+      this.xref,
+      stream.dict.getRaw("UseCMap")
+    );
+    let parent = null;
+    let parentName = null;
+    if (!absent(parentStream)) {
+      ancestors.add(identity);
+      parent = await this.unicodeMap(parentStream, ancestors);
+      if (!parent) {
+        return null;
+      }
+      const name = resolvePdfAObject(
+        this.xref,
+        parentStream.dict.getRaw("CMapName")
+      );
+      if (name instanceof Name) {
+        parentName = name.name;
+      } else if (!absent(name)) {
+        return null;
+      }
+    }
+    if (this.unicodeMaps.size >= MAX_VISITS) {
+      return null;
+    }
+
+    // A renderer may substitute raw bytes for an unsupported filter. Only
+    // inspect unfiltered or verified Flate data under the CMap byte budget.
+    let filter = resolvePdfAObject(this.xref, stream.dict.getRaw("Filter"));
+    if (Array.isArray(filter) && filter.length <= 1) {
+      filter = resolvePdfAObject(this.xref, filter[0]);
+    }
+    const supported =
+      stream instanceof FlateStream
+        ? isName(filter, "FlateDecode") || isName(filter, "Fl")
+        : absent(filter);
+    const bytes = supported && (await this.bytes(stream, this.unicodeStreams));
+    const map = bytes && readIdentityUnicodeMap(bytes, parent?.map, parentName);
+    const result = map ? { map, depth: parent ? parent.depth + 1 : 0 } : null;
+    this.unicodeMaps.set(identity, result);
+    return result;
+  }
+
   async unicodeInfo(font, descendant) {
     const system =
       descendant instanceof Dict && this.field(descendant, "CIDSystemInfo");
@@ -583,15 +649,8 @@ class PdfAFontInspection {
     if (absent(stream)) {
       return needsExplicitMap ? { map: null, needsExplicitMap } : null;
     }
-    if (
-      !(stream instanceof BaseStream) ||
-      !absent(stream.dict.getRaw("UseCMap"))
-    ) {
-      return null;
-    }
-    const bytes = await this.bytes(stream, this.unicodeStreams);
-    const map = bytes && readIdentityUnicodeMap(bytes);
-    return map ? { map, needsExplicitMap } : null;
+    const result = await this.unicodeMap(stream);
+    return result ? { map: result.map, needsExplicitMap } : null;
   }
 
   async fontInfo(font) {

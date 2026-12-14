@@ -92,18 +92,71 @@ function overlappingCodespaces(codespaces) {
   );
 }
 
+function sameCodespaces(codespaces, inherited) {
+  return (
+    codespaces.length === inherited.length &&
+    codespaces.every(
+      ([low, high], i) => low === inherited[i][0] && high === inherited[i][1]
+    )
+  );
+}
+
+function effectiveMappingRanges(mappings) {
+  const sorted = mappings.slice().sort((a, b) => a.low - b.low);
+  if (sorted.every(({ low }, i) => !i || low > sorted[i - 1].high)) {
+    return sorted;
+  }
+  // Adobe TN 5014, 5.2: later mapping definitions win. Track the winning
+  // definition in the bounded two-byte code domain, then keep disjoint ranges
+  // rather than expanding destination strings for all the possible codes.
+  const rows = new Map();
+  for (const [index, { low, high }] of mappings.entries()) {
+    // Both endpoints of an accepted mapping share the first source byte.
+    const highByte = low >> 8;
+    let winners = rows.get(highByte);
+    if (!winners) {
+      winners = new Uint16Array(256);
+      rows.set(highByte, winners);
+    }
+    winners.fill(index + 1, low & 255, (high & 255) + 1);
+  }
+  const ranges = [];
+  for (const highByte of [...rows.keys()].sort((a, b) => a - b)) {
+    const winners = rows.get(highByte);
+    const origin = highByte << 8;
+    for (let first = 0; first < winners.length;) {
+      const winner = winners[first];
+      let end = first + 1;
+      while (winners[end] === winner) {
+        end++;
+      }
+      if (winner) {
+        ranges.push({
+          low: origin + first,
+          high: origin + end - 1,
+          original: mappings[winner - 1],
+        });
+      }
+      first = end;
+    }
+  }
+  return ranges;
+}
+
 function lookupMapping(mappings, code) {
   let first = 0;
   let last = mappings.length - 1;
   while (first <= last) {
     const index = (first + last) >> 1;
-    const { low, high, value, values } = mappings[index];
+    const range = mappings[index];
+    const { low, high } = range;
     if (code < low) {
       last = index - 1;
     } else if (code > high) {
       first = index + 1;
     } else {
-      const offset = code - low;
+      const { low: source, value, values } = range.original ?? range;
+      const offset = code - source;
       if (values) {
         return values[offset];
       }
@@ -116,16 +169,20 @@ function lookupMapping(mappings, code) {
   return undefined;
 }
 
+function cmapName(token) {
+  return /^\/[^/]+$/.test(token ?? "") ? token.slice(1) : null;
+}
+
 // Rendering parsers can recover usable text from an incomplete CMap. A missing
 // entry can establish a PDF/A violation only within a fully read mapping.
-function readIdentityUnicodeMap(bytes) {
+function readIdentityUnicodeMap(bytes, parent = null, parentName = null) {
   const text = bytesToString(bytes);
   const lexer =
     /\s+|%[^\r\n]*|\((?:\\[\s\S]|[^\\()])*\)|<<|>>|<[\da-f\s]+>|\[|\]|[^\s<>()%[\]{}]+/giy;
   const tokens = [];
   while (lexer.lastIndex < text.length) {
     const token = lexer.exec(text)?.[0];
-    if (!token || tokens.length >= MAX_TOKENS || token === "usecmap") {
+    if (!token || tokens.length >= MAX_TOKENS) {
       return null;
     }
     if (!/^[\s%]/.test(token)) {
@@ -145,8 +202,43 @@ function readIdentityUnicodeMap(bytes) {
   }
   const codespaces = [];
   const mappings = [];
+  const literalEnds = [];
+  let name = null;
+  let useCMapName = null;
+  let seenSection = false;
+  let seenMapping = false;
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i];
+    if ((i === start || i === end) && literalEnds.length) {
+      return null;
+    }
+    if (token === "<<" || token === "[") {
+      literalEnds.push(token === "<<" ? ">>" : "]");
+    } else if (token === ">>" || token === "]") {
+      if (literalEnds.pop() !== token) {
+        return null;
+      }
+    } else if (token === "/CMapName" && tokens[i + 2] === "def") {
+      const declared = cmapName(tokens[i + 1]);
+      if (i <= start || i >= end || literalEnds.length || name || !declared) {
+        return null;
+      }
+      name = declared;
+    } else if (token === "usecmap") {
+      if (
+        i <= start + 1 ||
+        i >= end ||
+        literalEnds.length ||
+        seenSection ||
+        useCMapName
+      ) {
+        return null;
+      }
+      useCMapName = cmapName(tokens[i - 1]);
+      if (!useCMapName) {
+        return null;
+      }
+    }
     if (
       !/^(?:begin|end)(?:codespacerange|bfchar|bfrange|cidchar|cidrange|notdef)/.test(
         token
@@ -159,10 +251,14 @@ function readIdentityUnicodeMap(bytes) {
     if (
       i <= start ||
       i >= end ||
-      (!codespace && !range && token !== "beginbfchar")
+      literalEnds.length ||
+      (!codespace && !range && token !== "beginbfchar") ||
+      (codespace && seenMapping)
     ) {
       return null;
     }
+    seenSection = true;
+    seenMapping ||= !codespace;
     const count = /^\d+$/.test(tokens[i - 1]) ? Number(tokens[i - 1]) : -1;
     let cursor = i + 1;
     if (count < 0 || count > (end - cursor) / 2) {
@@ -210,22 +306,43 @@ function readIdentityUnicodeMap(bytes) {
     i = cursor;
   }
 
-  mappings.sort((a, b) => a.low - b.low);
-  const contains = code => codespaces.some(space => containsCode(space, code));
+  // A text usecmap must be corroborated by the resolved /UseCMap stream
+  // (ISO 32000-1, 9.7.5.4) and cannot redefine the parent's codespace.
   if (
-    !codespaces.length ||
+    literalEnds.length ||
+    (useCMapName &&
+      (!parent ||
+        useCMapName !== (parent.name ?? parentName) ||
+        (parentName !== null && useCMapName !== parentName) ||
+        codespaces.length))
+  ) {
+    return null;
+  }
+  codespaces.sort((a, b) => a[0] - b[0]);
+  const effectiveCodespaces = parent?.codespaces ?? codespaces;
+  if (
+    !effectiveCodespaces.length ||
     overlappingCodespaces(codespaces) ||
+    (parent &&
+      codespaces.length &&
+      !sameCodespaces(codespaces, effectiveCodespaces)) ||
     mappings.some(
-      ({ low, high }, i) =>
-        (i > 0 && low <= mappings[i - 1].high) ||
-        !codespaces.some(
+      ({ low, high }) =>
+        !effectiveCodespaces.some(
           space => containsCode(space, low) && containsCode(space, high)
         )
     )
   ) {
     return null;
   }
-  return { contains, lookup: code => lookupMapping(mappings, code) };
+  const ranges = effectiveMappingRanges(mappings);
+  return {
+    name,
+    codespaces: effectiveCodespaces,
+    contains: code =>
+      effectiveCodespaces.some(space => containsCode(space, code)),
+    lookup: code => lookupMapping(ranges, code) ?? parent?.lookup(code),
+  };
 }
 
 export { readIdentityUnicodeMap };
