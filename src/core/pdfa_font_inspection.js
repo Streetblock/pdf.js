@@ -26,10 +26,13 @@ import { Lexer, Parser } from "./parser.js";
 import { BaseStream } from "./base_stream.js";
 import { EvaluatorPreprocessor } from "./evaluator.js";
 import { FlateStream } from "./flate_stream.js";
+import { FontFlags } from "./fonts_utils.js";
 import { getEncoding } from "./encodings.js";
+import { isAdobeGlyphName } from "./glyphlist.js";
 import { MissingDataException } from "./core_utils.js";
 import { readFlate } from "./pdfa_xref_inspection.js";
-import { readIdentityUnicodeMap } from "./pdfa_unicode_inspection.js";
+import { readPdfAEncodingCMap } from "./pdfa_encoding_inspection.js";
+import { readPdfAUnicodeMap } from "./pdfa_unicode_inspection.js";
 import { resolvePdfAObject } from "./pdfa_object_inspection.js";
 import { Stream } from "./stream.js";
 
@@ -52,6 +55,13 @@ const TOTAL_BYTES = 16 * 1024 * 1024;
 const UNICODE_BYTES = 2 * 1024 * 1024;
 const MAX_USE_CMAP_DEPTH = 5;
 const FONT_KEYS = ["FontFile", "FontFile2", "FontFile3"];
+const SIMPLE_FONT_TYPES = new Set(["Type1", "MMType1", "Type3", "TrueType"]);
+const UNICODE_ENCODINGS = new Set([
+  "MacRomanEncoding",
+  "MacExpertEncoding",
+  "WinAnsiEncoding",
+]);
+const ADOBE_COLLECTIONS = new Set(["GB1", "CNS1", "Japan1", "Korea1"]);
 
 function absent(value) {
   return value === null || value === undefined;
@@ -133,6 +143,7 @@ class PdfAFontInspection {
     this.streams = { decoded: new Map(), remaining: TOTAL_BYTES };
     this.unicodeStreams = { decoded: new Map(), remaining: UNICODE_BYTES };
     this.unicodeMaps = new Map();
+    this.encodingMaps = new Map();
     this.fonts = new Map();
     this.visits = 0;
     this.operators = 0;
@@ -546,20 +557,28 @@ class PdfAFontInspection {
   }
 
   encoding(font) {
-    const value = this.field(font, "Encoding");
+    const value = resolvePdfAObject(this.xref, font.getRaw("Encoding"));
     const base =
-      value instanceof Dict ? this.field(value, "BaseEncoding") : value;
-    const names =
-      base instanceof Name ? getEncoding(base.name)?.slice() || [] : [];
+      value instanceof Dict
+        ? resolvePdfAObject(this.xref, value.getRaw("BaseEncoding"))
+        : value;
+    const table = base instanceof Name ? getEncoding(base.name) : null;
+    const names = table?.slice() ?? [];
+    const predefined = base instanceof Name && UNICODE_ENCODINGS.has(base.name);
+    const differencesByCode = new Set();
+    const result = { names, predefined, differencesByCode };
     if (!(value instanceof Dict)) {
-      return names;
+      return result;
     }
-    const differences = this.field(value, "Differences");
+    const differences = resolvePdfAObject(
+      this.xref,
+      value.getRaw("Differences")
+    );
     if (absent(differences)) {
-      return names;
+      return result;
     }
     if (!Array.isArray(differences) || differences.length > 1024) {
-      return [];
+      return null;
     }
     let code = -1;
     for (const raw of differences) {
@@ -567,15 +586,16 @@ class PdfAFontInspection {
       if (Number.isInteger(entry) && entry >= 0 && entry <= 255) {
         code = entry;
       } else if (entry instanceof Name && code >= 0 && code <= 255) {
+        differencesByCode.add(code);
         names[code++] = entry.name;
       } else {
-        return [];
+        return null;
       }
     }
-    return names;
+    return result;
   }
 
-  async unicodeMap(stream, ancestors = new Set()) {
+  async cmap(stream, parse, cache, ancestors = new Set()) {
     if (
       !(stream instanceof BaseStream) ||
       !(stream.dict instanceof Dict) ||
@@ -589,8 +609,8 @@ class PdfAFontInspection {
     if (ancestors.has(identity)) {
       return null;
     }
-    if (this.unicodeMaps.has(identity)) {
-      const cached = this.unicodeMaps.get(identity);
+    if (cache.has(identity)) {
+      const cached = cache.get(identity);
       return cached && ancestors.size + cached.depth <= MAX_USE_CMAP_DEPTH
         ? cached
         : null;
@@ -603,7 +623,7 @@ class PdfAFontInspection {
     let parentName = null;
     if (!absent(parentStream)) {
       ancestors.add(identity);
-      parent = await this.unicodeMap(parentStream, ancestors);
+      parent = await this.cmap(parentStream, parse, cache, ancestors);
       if (!parent) {
         return null;
       }
@@ -617,7 +637,7 @@ class PdfAFontInspection {
         return null;
       }
     }
-    if (this.unicodeMaps.size >= MAX_VISITS) {
+    if (cache.size >= MAX_VISITS) {
       return null;
     }
 
@@ -632,34 +652,49 @@ class PdfAFontInspection {
         ? isName(filter, "FlateDecode") || isName(filter, "Fl")
         : absent(filter);
     const bytes = supported && (await this.bytes(stream, this.unicodeStreams));
-    const map = bytes && readIdentityUnicodeMap(bytes, parent?.map, parentName);
+    const map = bytes && parse(bytes, parent?.map, parentName);
     const result = map ? { map, depth: parent ? parent.depth + 1 : 0 } : null;
-    this.unicodeMaps.set(identity, result);
+    cache.set(identity, result);
     return result;
   }
 
-  async unicodeInfo(font, descendant) {
+  async unicodeInfo(font, descendant, width) {
     const system =
       descendant instanceof Dict && this.field(descendant, "CIDSystemInfo");
+    const registry = system instanceof Dict && this.field(system, "Registry");
+    const ordering = system instanceof Dict && this.field(system, "Ordering");
     const needsExplicitMap =
-      system instanceof Dict &&
-      this.field(system, "Registry") === "Adobe" &&
-      this.field(system, "Ordering") === "Identity";
-    const stream = this.field(font, "ToUnicode");
+      typeof registry === "string" &&
+      typeof ordering === "string" &&
+      !(registry === "Adobe" && ADOBE_COLLECTIONS.has(ordering));
+    const stream = resolvePdfAObject(this.xref, font.getRaw("ToUnicode"));
     if (absent(stream)) {
-      return needsExplicitMap ? { map: null, needsExplicitMap } : null;
+      return { map: null, needsExplicitMap };
     }
-    const result = await this.unicodeMap(stream);
-    return result ? { map: result.map, needsExplicitMap } : null;
+    const result = await this.cmap(
+      stream,
+      readPdfAUnicodeMap,
+      this.unicodeMaps
+    );
+    if (
+      !result ||
+      (width && result.map.codespaces.some(space => space.length !== width))
+    ) {
+      return null;
+    }
+    return { map: result.map, needsExplicitMap };
   }
 
   async fontInfo(font) {
     const type = this.field(font, "Subtype");
+    const composite = isName(type, "Type0");
+    const simple = type instanceof Name && SIMPLE_FONT_TYPES.has(type.name);
     let target = font,
       identity = false,
+      encodingMap = null,
       cidMap = UNKNOWN,
-      names = null;
-    if (isName(type, "Type0")) {
+      encodingInfo = null;
+    if (composite) {
       const descendants = this.field(font, "DescendantFonts");
       target =
         Array.isArray(descendants) && descendants.length === 1
@@ -668,8 +703,16 @@ class PdfAFontInspection {
       const encoding = this.field(font, "Encoding");
       identity =
         isName(encoding, "Identity-H") || isName(encoding, "Identity-V");
+      if (!identity && encoding instanceof BaseStream) {
+        const result = await this.cmap(
+          encoding,
+          readPdfAEncodingCMap,
+          this.encodingMaps
+        );
+        encodingMap = result?.map ?? null;
+      }
       if (
-        identity &&
+        (identity || encodingMap) &&
         target instanceof Dict &&
         isName(this.field(target, "Subtype"), "CIDFontType2")
       ) {
@@ -687,11 +730,33 @@ class PdfAFontInspection {
           }
         }
       }
-    } else {
-      names = this.encoding(font);
+    } else if (simple) {
+      encodingInfo = this.encoding(font);
     }
-    const unicode = identity ? await this.unicodeInfo(font, target) : null;
-    return { type, target, identity, cidMap, names, unicode, program: null };
+    let unicode = null;
+    if (simple) {
+      unicode = await this.unicodeInfo(font, null, 1);
+    } else if (identity || encodingMap) {
+      unicode = await this.unicodeInfo(font, target, identity ? 2 : 0);
+    }
+    const descriptor =
+      isName(type, "TrueType") && this.field(font, "FontDescriptor");
+    const flags = descriptor instanceof Dict && this.field(descriptor, "Flags");
+    const nonSymbolic =
+      Number.isInteger(flags) &&
+      (flags & (FontFlags.Symbolic | FontFlags.Nonsymbolic)) ===
+        FontFlags.Nonsymbolic;
+    return {
+      type,
+      target,
+      identity,
+      encodingMap,
+      cidMap,
+      encodingInfo,
+      unicode,
+      nonSymbolic,
+      program: null,
+    };
   }
 
   async embedded(info) {
@@ -823,8 +888,9 @@ class PdfAFontInspection {
     }
   }
 
-  showUnicode(code, unicode, path) {
-    const mapped = unicode?.map?.lookup(code);
+  showUnicode(code, length, info, path) {
+    const { unicode, encodingInfo, type, nonSymbolic } = info;
+    const mapped = unicode?.map?.lookup(code, length);
     if (mapped !== undefined) {
       this.note(
         UNICODE,
@@ -843,15 +909,52 @@ class PdfAFontInspection {
           ? "The ToUnicode value of the used source code contains no forbidden code point."
           : `The ToUnicode value of the used source code contains U+${forbidden.charCodeAt(0).toString(16).padStart(4, "0").toUpperCase()}.`
       );
-    } else if (
-      unicode?.needsExplicitMap &&
-      (!unicode.map || unicode.map.contains(code))
-    ) {
+      return;
+    }
+    if (!unicode || (unicode.map && !unicode.map.contains(code, length))) {
+      this.unknown(
+        path,
+        "No complete Unicode mapping could be verified for this used source code.",
+        UNICODE_RULES
+      );
+      return;
+    }
+
+    // PDF/A-3 permits the standard one-byte encodings and glyph-list
+    // mappings for the supported simple font types. Do not infer semantics
+    // from a substituted font or heuristic glyph-name conversion.
+    const name = encodingInfo?.names[code];
+    const declared =
+      encodingInfo?.predefined || encodingInfo?.differencesByCode.has(code);
+    const glyphListApplies =
+      isName(type, "Type1") || isName(type, "MMType1") || isName(type, "Type3");
+    const fallback =
+      declared &&
+      (encodingInfo.predefined || glyphListApplies || nonSymbolic) &&
+      isAdobeGlyphName(name);
+    const missing =
+      unicode.needsExplicitMap ||
+      (declared &&
+        (glyphListApplies || (encodingInfo.predefined && !nonSymbolic)));
+    if (fallback) {
+      this.note(
+        UNICODE,
+        "pass",
+        path,
+        "The original font encoding maps the used code through a known glyph name."
+      );
+      this.note(
+        UNICODE_VALUE,
+        "pass",
+        path,
+        "The used code has no explicit ToUnicode value to check."
+      );
+    } else if (missing) {
       this.note(
         UNICODE,
         "fail",
         path,
-        `Used source code <${code.toString(16).padStart(4, "0")}> has no ToUnicode value for this Adobe/Identity font.`
+        `Used source code <${code.toString(16).padStart(length * 2, "0")}> has no usable Unicode mapping.`
       );
       this.note(
         UNICODE_VALUE,
@@ -980,7 +1083,10 @@ class PdfAFontInspection {
         );
       }
     }
-    if (!(info.type instanceof Name) || (composite && !info.identity)) {
+    if (
+      !(info.type instanceof Name) ||
+      (composite && !info.identity && !info.encodingMap)
+    ) {
       this.unknown(
         path,
         "This font's original character mapping is not supported.",
@@ -988,16 +1094,9 @@ class PdfAFontInspection {
       );
       return;
     }
-    if (!composite) {
-      this.unknown(
-        path,
-        "Unicode mapping for this simple font is outside this inspection.",
-        UNICODE_RULES
-      );
-    }
-    const width = composite ? 2 : 1;
+    const width = info.identity ? 2 : 1;
     for (const text of strings) {
-      if (text.length % width !== 0) {
+      if (info.identity && text.length % 2 !== 0) {
         this.unknown(
           path,
           "The shown text ends inside a character code.",
@@ -1005,7 +1104,7 @@ class PdfAFontInspection {
         );
         continue;
       }
-      for (let i = 0; i < text.length; i += width) {
+      for (let i = 0; i < text.length;) {
         if (this.counts.glyphs >= MAX_GLYPHS) {
           this.unknown(
             path,
@@ -1015,16 +1114,46 @@ class PdfAFontInspection {
           return;
         }
         this.counts.glyphs++;
-        const code =
-          width === 1
-            ? text.charCodeAt(i)
-            : 256 * text.charCodeAt(i) + text.charCodeAt(i + 1);
+        const first = text.charCodeAt(i);
+        const second = info.identity ? text.charCodeAt(i + 1) : 0;
+        if (first > 255 || second > 255) {
+          this.unknown(
+            path,
+            "The original text does not resolve to byte-valued character codes.",
+            relevant
+          );
+          break;
+        }
+        const encoded = info.encodingMap
+          ? info.encodingMap.readCode(text, i)
+          : {
+              code: info.identity ? 256 * first + second : first,
+              length: width,
+            };
+        if (!encoded) {
+          this.unknown(
+            path,
+            "The original encoding cannot segment the remaining shown text.",
+            relevant
+          );
+          break;
+        }
+        const { code, length, cid } = encoded;
+        i += length;
+        this.showUnicode(code, length, info, path);
         if (composite) {
-          this.showUnicode(code, info.unicode, path);
-          this.showCid(code, info, program, path);
+          if (info.identity || cid !== undefined) {
+            this.showCid(info.identity ? code : cid, info, program, path);
+          } else {
+            this.unknown(
+              path,
+              "The original encoding could not establish the glyph index.",
+              visible ? [GLYPH, NOTDEF] : [NOTDEF]
+            );
+          }
           continue;
         }
-        const name = info.names?.[code];
+        const name = info.encodingInfo?.names[code];
         if (name === ".notdef") {
           this.note(
             NOTDEF,

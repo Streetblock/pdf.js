@@ -15,7 +15,7 @@
 
 import { getLookupTableFactory } from "./core_utils.js";
 
-const getGlyphsUnicode = getLookupTableFactory(function (t) {
+const getBaseGlyphsUnicode = getLookupTableFactory(function (t) {
   t.A = 0x0041;
   t.AE = 0x00c6;
   t.AEacute = 0x01fc;
@@ -4227,6 +4227,156 @@ const getGlyphsUnicode = getLookupTableFactory(function (t) {
   t.zstroke = 0x01b6;
   t.zuhiragana = 0x305a;
   t.zukatakana = 0x30ba;
+});
+
+// Rendering aliases that are absent from the Adobe Glyph List and ISO 32000-1
+// Annex D's Symbol font encoding.
+const RENDERING_ALIASES = new Set([
+  "angbracketleft",
+  "angbracketright",
+  "circlecopyrt",
+  "controlNULL",
+  "f_f",
+  "f_f_i",
+  "f_f_l",
+  "f_i",
+  "f_l",
+  "planckover2pi",
+  "planckover2pi1",
+]);
+
+/**
+ * Glyph names with multi-scalar Unicode values from the Adobe Glyph List 2.0.
+ * https://github.com/adobe-type-tools/agl-aglfn
+ *
+ * Copyright 2002-2019 Adobe (http://www.adobe.com/).
+ *
+ * Redistribution and use in source and binary forms, with or
+ * without modification, are permitted provided that the
+ * following conditions are met:
+ *
+ * Redistributions of source code must retain the above
+ * copyright notice, this list of conditions and the following
+ * disclaimer.
+ *
+ * Redistributions in binary form must reproduce the above
+ * copyright notice, this list of conditions and the following
+ * disclaimer in the documentation and/or other materials
+ * provided with the distribution.
+ *
+ * Neither the name of Adobe nor the names of its contributors
+ * may be used to endorse or promote products derived from this
+ * software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND
+ * CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+ * INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+ * DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+ * CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+ * NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+ * LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+ * OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+ * SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ * @license BSD-3-Clause
+ */
+const MULTI_SCALAR_GLYPH_NAMES = new Set([
+  "dalethatafpatah",
+  "dalethatafpatahhebrew",
+  "dalethatafsegol",
+  "dalethatafsegolhebrew",
+  "dalethiriq",
+  "dalethiriqhebrew",
+  "daletholam",
+  "daletholamhebrew",
+  "daletpatah",
+  "daletpatahhebrew",
+  "daletqamats",
+  "daletqamatshebrew",
+  "daletqubuts",
+  "daletqubutshebrew",
+  "daletsegol",
+  "daletsegolhebrew",
+  "daletsheva",
+  "daletshevahebrew",
+  "dalettsere",
+  "dalettserehebrew",
+  "finalkafqamats",
+  "finalkafqamatshebrew",
+  "finalkafsheva",
+  "finalkafshevahebrew",
+  "hamzadammaarabic",
+  "hamzadammatanarabic",
+  "hamzafathaarabic",
+  "hamzafathatanarabic",
+  "hamzalowkasraarabic",
+  "hamzalowkasratanarabic",
+  "hamzasukunarabic",
+  "lamedholam",
+  "lamedholamdagesh",
+  "lamedholamdageshhebrew",
+  "lamedholamhebrew",
+  "lammeemjeeminitialarabic",
+  "lammeemkhahinitialarabic",
+  "noonhehinitialarabic",
+  "qofhatafpatah",
+  "qofhatafpatahhebrew",
+  "qofhatafsegol",
+  "qofhatafsegolhebrew",
+  "qofhiriq",
+  "qofhiriqhebrew",
+  "qofholam",
+  "qofholamhebrew",
+  "qofpatah",
+  "qofpatahhebrew",
+  "qofqamats",
+  "qofqamatshebrew",
+  "qofqubuts",
+  "qofqubutshebrew",
+  "qofsegol",
+  "qofsegolhebrew",
+  "qofsheva",
+  "qofshevahebrew",
+  "qoftsere",
+  "qoftserehebrew",
+  "rehyehaleflamarabic",
+  "reshhatafpatah",
+  "reshhatafpatahhebrew",
+  "reshhatafsegol",
+  "reshhatafsegolhebrew",
+  "reshhiriq",
+  "reshhiriqhebrew",
+  "reshholam",
+  "reshholamhebrew",
+  "reshpatah",
+  "reshpatahhebrew",
+  "reshqamats",
+  "reshqamatshebrew",
+  "reshqubuts",
+  "reshqubutshebrew",
+  "reshsegol",
+  "reshsegolhebrew",
+  "reshsheva",
+  "reshshevahebrew",
+  "reshtsere",
+  "reshtserehebrew",
+  "shaddafathatanarabic",
+  "tchehmeeminitialarabic",
+]);
+
+function isAdobeGlyphName(name) {
+  return (
+    (Object.hasOwn(getBaseGlyphsUnicode(), name) &&
+      !RENDERING_ALIASES.has(name)) ||
+    MULTI_SCALAR_GLYPH_NAMES.has(name)
+  );
+}
+
+const getGlyphsUnicode = getLookupTableFactory(function (t) {
+  Object.assign(t, getBaseGlyphsUnicode());
   t[".notdef"] = 0x0000;
 
   // TeX-specific glyph names.
@@ -4554,4 +4704,4 @@ const getDingbatsGlyphsUnicode = getLookupTableFactory(function (t) {
   t[".notdef"] = 0x0000;
 });
 
-export { getDingbatsGlyphsUnicode, getGlyphsUnicode };
+export { getDingbatsGlyphsUnicode, getGlyphsUnicode, isAdobeGlyphName };

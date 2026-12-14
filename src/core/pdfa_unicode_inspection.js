@@ -13,21 +13,22 @@
  * limitations under the License.
  */
 
-import { bytesToString } from "../shared/util.js";
+import {
+  cmapRangesOverlap,
+  codeInCMapRange,
+  readCMapCode,
+  readCMapName,
+  readCMapRange,
+  tokenizeCMap,
+} from "./pdfa_encoding_inspection.js";
 
-const MAX_TOKENS = 20_000;
 const MAX_DESTINATION_BYTES = 512;
 const utf16 = new TextDecoder("utf-16be", { fatal: true, ignoreBOM: true });
 
 function hex(token) {
-  return /^<[\da-f\s]+>$/i.test(token ?? "")
-    ? token.slice(1, -1).replaceAll(/\s/g, "")
+  return /^<[\da-f\0\t\n\f\r ]+>$/i.test(token ?? "")
+    ? token.slice(1, -1).replaceAll(/[\0\t\n\f\r ]/g, "")
     : "";
-}
-
-function identityCode(token) {
-  const digits = hex(token);
-  return digits.length === 4 ? parseInt(digits, 16) : -1;
 }
 
 function unicodeDestination(token) {
@@ -67,28 +68,9 @@ function readRangeDestination(tokens, index, span) {
   return { next: index + 1, value };
 }
 
-// For two-byte Identity codes, a codespace is a rectangle, not a numeric
-// interval. The low and high bounds apply separately to each byte.
-function containsCode([low, high], code) {
-  return (
-    code >> 8 >= low >> 8 &&
-    code >> 8 <= high >> 8 &&
-    (code & 255) >= (low & 255) &&
-    (code & 255) <= (high & 255)
-  );
-}
-
 function overlappingCodespaces(codespaces) {
-  return codespaces.some(([low, high], i) =>
-    codespaces
-      .slice(i + 1)
-      .some(
-        ([otherLow, otherHigh]) =>
-          low >> 8 <= otherHigh >> 8 &&
-          otherLow >> 8 <= high >> 8 &&
-          (low & 255) <= (otherHigh & 255) &&
-          (otherLow & 255) <= (high & 255)
-      )
+  return codespaces.some((space, i) =>
+    codespaces.slice(i + 1).some(other => cmapRangesOverlap(space, other))
   );
 }
 
@@ -96,7 +78,10 @@ function sameCodespaces(codespaces, inherited) {
   return (
     codespaces.length === inherited.length &&
     codespaces.every(
-      ([low, high], i) => low === inherited[i][0] && high === inherited[i][1]
+      ({ low, high, length }, i) =>
+        low === inherited[i].low &&
+        high === inherited[i].high &&
+        length === inherited[i].length
     )
   );
 }
@@ -107,23 +92,23 @@ function effectiveMappingRanges(mappings) {
     return sorted;
   }
   // Adobe TN 5014, 5.2: later mapping definitions win. Track the winning
-  // definition in the bounded two-byte code domain, then keep disjoint ranges
+  // definition within each final source byte range, then keep disjoint ranges
   // rather than expanding destination strings for all the possible codes.
   const rows = new Map();
   for (const [index, { low, high }] of mappings.entries()) {
     // Both endpoints of an accepted mapping share the first source byte.
-    const highByte = low >> 8;
-    let winners = rows.get(highByte);
+    const prefix = low >>> 8;
+    let winners = rows.get(prefix);
     if (!winners) {
       winners = new Uint16Array(256);
-      rows.set(highByte, winners);
+      rows.set(prefix, winners);
     }
     winners.fill(index + 1, low & 255, (high & 255) + 1);
   }
   const ranges = [];
-  for (const highByte of [...rows.keys()].sort((a, b) => a - b)) {
-    const winners = rows.get(highByte);
-    const origin = highByte << 8;
+  for (const prefix of [...rows.keys()].sort((a, b) => a - b)) {
+    const winners = rows.get(prefix);
+    const origin = prefix * 256;
     for (let first = 0; first < winners.length;) {
       const winner = winners[first];
       let end = first + 1;
@@ -169,25 +154,12 @@ function lookupMapping(mappings, code) {
   return undefined;
 }
 
-function cmapName(token) {
-  return /^\/[^/]+$/.test(token ?? "") ? token.slice(1) : null;
-}
-
 // Rendering parsers can recover usable text from an incomplete CMap. A missing
 // entry can establish a PDF/A violation only within a fully read mapping.
-function readIdentityUnicodeMap(bytes, parent = null, parentName = null) {
-  const text = bytesToString(bytes);
-  const lexer =
-    /\s+|%[^\r\n]*|\((?:\\[\s\S]|[^\\()])*\)|<<|>>|<[\da-f\s]+>|\[|\]|[^\s<>()%[\]{}]+/giy;
-  const tokens = [];
-  while (lexer.lastIndex < text.length) {
-    const token = lexer.exec(text)?.[0];
-    if (!token || tokens.length >= MAX_TOKENS) {
-      return null;
-    }
-    if (!/^[\s%]/.test(token)) {
-      tokens.push(token);
-    }
+function readPdfAUnicodeMap(bytes, parent = null, parentName = null) {
+  const tokens = tokenizeCMap(bytes);
+  if (!tokens) {
+    return null;
   }
 
   const start = tokens.indexOf("begincmap");
@@ -219,7 +191,7 @@ function readIdentityUnicodeMap(bytes, parent = null, parentName = null) {
         return null;
       }
     } else if (token === "/CMapName" && tokens[i + 2] === "def") {
-      const declared = cmapName(tokens[i + 1]);
+      const declared = readCMapName(tokens[i + 1]);
       if (i <= start || i >= end || literalEnds.length || name || !declared) {
         return null;
       }
@@ -234,7 +206,7 @@ function readIdentityUnicodeMap(bytes, parent = null, parentName = null) {
       ) {
         return null;
       }
-      useCMapName = cmapName(tokens[i - 1]);
+      useCMapName = readCMapName(tokens[i - 1]);
       if (!useCMapName) {
         return null;
       }
@@ -265,39 +237,43 @@ function readIdentityUnicodeMap(bytes, parent = null, parentName = null) {
       return null;
     }
     for (let row = 0; row < count; row++) {
-      const low = identityCode(tokens[cursor++]);
-      if (low < 0) {
+      if (codespace) {
+        const space = readCMapRange(tokens[cursor++], tokens[cursor++]);
+        if (!space || codespaces.length >= 32) {
+          return null;
+        }
+        codespaces.push(space);
+        continue;
+      }
+      const first = readCMapCode(tokens[cursor++]);
+      if (!first) {
         return null;
       }
-      if (codespace) {
-        const high = identityCode(tokens[cursor++]);
+      const { code: low, length } = first;
+      if (range) {
+        const last = readCMapCode(tokens[cursor++]);
+        // A range spanning leading bytes may need multidimensional decoding.
         if (
-          high < low ||
-          (high & 255) < (low & 255) ||
-          codespaces.length >= 32
+          last?.length !== length ||
+          last.code < low ||
+          last.code >>> 8 !== low >>> 8
         ) {
           return null;
         }
-        codespaces.push([low, high]);
-      } else if (range) {
-        const high = identityCode(tokens[cursor++]);
-        // A range spanning leading bytes may need multidimensional decoding.
-        if (high < low || high >> 8 !== low >> 8) {
-          return null;
-        }
+        const high = last.code;
         const destination = readRangeDestination(tokens, cursor, high - low);
         if (!destination) {
           return null;
         }
         const { next, value, values } = destination;
-        mappings.push({ low, high, value, values });
+        mappings.push({ low, high, value, values, length });
         cursor = next;
       } else {
         const value = unicodeDestination(tokens[cursor++]);
         if (value === undefined) {
           return null;
         }
-        mappings.push({ low, high: low, value });
+        mappings.push({ low, high: low, value, length });
       }
     }
     if (cursor >= end || tokens[cursor] !== `end${token.slice(5)}`) {
@@ -318,7 +294,7 @@ function readIdentityUnicodeMap(bytes, parent = null, parentName = null) {
   ) {
     return null;
   }
-  codespaces.sort((a, b) => a[0] - b[0]);
+  codespaces.sort((a, b) => a.length - b.length || a.low - b.low);
   const effectiveCodespaces = parent?.codespaces ?? codespaces;
   if (
     !effectiveCodespaces.length ||
@@ -327,22 +303,32 @@ function readIdentityUnicodeMap(bytes, parent = null, parentName = null) {
       codespaces.length &&
       !sameCodespaces(codespaces, effectiveCodespaces)) ||
     mappings.some(
-      ({ low, high }) =>
+      ({ low, high, length }) =>
         !effectiveCodespaces.some(
-          space => containsCode(space, low) && containsCode(space, high)
+          space =>
+            space.length === length &&
+            codeInCMapRange(low, space) &&
+            codeInCMapRange(high, space)
         )
     )
   ) {
     return null;
   }
-  const ranges = effectiveMappingRanges(mappings);
+  const byLength = [];
+  for (const mapping of mappings) {
+    (byLength[mapping.length] ??= []).push(mapping);
+  }
+  const ranges = byLength.map(effectiveMappingRanges);
   return {
     name,
     codespaces: effectiveCodespaces,
-    contains: code =>
-      effectiveCodespaces.some(space => containsCode(space, code)),
-    lookup: code => lookupMapping(ranges, code) ?? parent?.lookup(code),
+    contains: (code, length) =>
+      effectiveCodespaces.some(
+        space => space.length === length && codeInCMapRange(code, space)
+      ),
+    lookup: (code, length) =>
+      lookupMapping(ranges[length] ?? [], code) ?? parent?.lookup(code, length),
   };
 }
 
-export { readIdentityUnicodeMap };
+export { readPdfAUnicodeMap };
