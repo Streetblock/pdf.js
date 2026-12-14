@@ -14,7 +14,7 @@
  */
 
 import { Cmd, EOF, isName, Name, Ref } from "./primitives.js";
-import { EvaluatorPreprocessor } from "./evaluator.js";
+import { isDelimiter, skipWhite } from "./pdfa_raw_syntax.js";
 import { Parser } from "./parser.js";
 import { PdfAScalarLexer } from "./pdfa_scalar_inspection.js";
 import { Stream } from "./stream.js";
@@ -23,6 +23,15 @@ const INLINE_IMAGE_FILTER_RULE = "6.1.10-1";
 const MAX_FILTERS = 256;
 const MAX_TOKENS = 200_000;
 const AMBIGUOUS = Symbol("ambiguous");
+const UNEXPECTED_CONTENT_TOKENS = new Set([
+  "ID",
+  "EI",
+  "]",
+  ">",
+  ">>",
+  "{",
+  "}",
+]);
 
 // ISO 32000-1 8.9.7 and Tables 93–94, with PDF/A's restrictions on LZW and
 // Crypt. JBIG2Decode and JPXDecode are only available for external images.
@@ -305,11 +314,21 @@ function endInlineImage(dict, bytes, start) {
     : null;
 }
 
+class PdfAContentLexer extends PdfAScalarLexer {
+  getObj() {
+    const { bytes, end } = this.stream;
+    this.previousTokenStart = this.lastTokenStart;
+    this.lastTokenStart = skipWhite(bytes, this.tokenEnd, end);
+    return super.getObj();
+  }
+}
+
 function inspectPdfAInlineImageFilters(
   bytes,
   remainingTokens = MAX_TOKENS,
   onHexString = null,
-  onScalarFinding = null
+  onScalarFinding = null,
+  onOperator = null
 ) {
   let tokens = 0,
     images = 0,
@@ -319,13 +338,16 @@ function inspectPdfAInlineImageFilters(
     open,
     failure;
   try {
+    // The renderer's command map can split a single token such as qQ
+    // into multiple known operators. Validation uses original token boundaries.
+    const lexer = new PdfAContentLexer(
+      new Stream(bytes),
+      null,
+      onHexString,
+      onScalarFinding
+    );
     const parser = new Parser({
-      lexer: new PdfAScalarLexer(
-        new Stream(bytes),
-        EvaluatorPreprocessor.opMap,
-        onHexString,
-        onScalarFinding
-      ),
+      lexer,
       xref: null,
       inlineImageObserver(dict, { offset, start }) {
         if (!atImage) {
@@ -361,18 +383,27 @@ function inspectPdfAInlineImageFilters(
         break;
       }
       tokens++;
-      atImage = parser.buf1 instanceof Cmd && parser.buf1.cmd === "BI";
+      const operator = parser.buf1 instanceof Cmd ? parser.buf1.cmd : null;
+      atImage = operator === "BI";
       if (atImage && operands !== 0) {
         throw new Error("An inline image cannot have content operands.");
       }
-      const token = parser.getObj();
-      if (atImage || token instanceof Cmd) {
-        if (
-          token instanceof Cmd &&
-          (token.cmd === "ID" || token.cmd === "EI")
-        ) {
-          throw new Error("An inline image operator is out of context.");
+      if (UNEXPECTED_CONTENT_TOKENS.has(operator)) {
+        throw new Error("A content token is out of context.");
+      }
+      if (operator !== null && operator !== "[" && operator !== "<<") {
+        // Parser.buf1 is the older of the lexer's two lookahead tokens.
+        const offset = lexer.previousTokenStart;
+        if (offset > 0 && !isDelimiter(bytes[offset - 1])) {
+          throw new Error("A content operator has no leading token boundary.");
         }
+        onOperator?.(operator, offset);
+      }
+      const token = parser.getObj();
+      if (token instanceof Ref) {
+        throw new Error("A content operand is an indirect reference.");
+      }
+      if (atImage || token instanceof Cmd) {
         operands = 0;
       } else {
         operands++;

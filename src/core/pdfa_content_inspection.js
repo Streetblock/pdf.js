@@ -21,11 +21,20 @@ import {
   UNREADABLE_PDF_A_OBJECT,
 } from "./pdfa_object_inspection.js";
 import { BaseStream } from "./base_stream.js";
+import { EvaluatorPreprocessor } from "./evaluator.js";
 import { inspectPdfAInlineImageFilters } from "./pdfa_inline_image_inspection.js";
 import { SCALAR_RULES } from "./pdfa_scalar_inspection.js";
 
 const INLINE_FILTER = "6.1.10-1";
-const TOKEN_RULES = [...HEX_STRING_RULES, ...SCALAR_RULES];
+const GRAPHICS_STACK = "6.1.13-8";
+const DEFINED_OPERATORS = "6.2.2-1";
+const MAX_GRAPHICS_STACK = 28;
+const TOKEN_RULES = [
+  ...HEX_STRING_RULES,
+  ...SCALAR_RULES,
+  GRAPHICS_STACK,
+  DEFINED_OPERATORS,
+];
 const IDS = [...TOKEN_RULES, INLINE_FILTER];
 const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
 const MAX_DEPTH = 64;
@@ -37,8 +46,9 @@ const MAX_TOKENS = 250_000;
 const absent = value => value === undefined || value === null;
 
 class PdfAContentInspection {
-  constructor(xref) {
+  constructor(xref, usedForms) {
     this.xref = xref;
+    this.usedForms = usedForms;
     this.checks = new Map();
     this.objects = new Set();
     this.streams = new Set();
@@ -131,7 +141,7 @@ class PdfAContentInspection {
       absent(subtype) &&
       this.resolve(dict.getRaw("PatternType")) === 1;
     if (form || tiling) {
-      this.content([value], path);
+      this.content([value], path, this.usedForms.has(dict.objId || value));
     }
     if (
       form ||
@@ -178,7 +188,7 @@ class PdfAContentInspection {
     } else if (isName(subtype, "Type3")) {
       const procs = this.resolve(dict.getRaw("CharProcs"));
       if (procs instanceof Dict) {
-        this.streamDictionary(procs, `${path}/CharProcs`);
+        this.streamDictionary(procs, `${path}/CharProcs`, false);
       } else {
         this.unknown(
           IDS,
@@ -226,7 +236,7 @@ class PdfAContentInspection {
       ) {
         const type = this.resolve(stream.dict.getRaw("Type"));
         if (absent(type) || isName(type, "Pattern")) {
-          this.content([stream], location);
+          this.content([stream], location, false);
           this.patterns(stream.dict, location, depth + 1);
         }
       }
@@ -264,7 +274,7 @@ class PdfAContentInspection {
     }
   }
 
-  streamDictionary(dict, path) {
+  streamDictionary(dict, path, usageEstablished = true) {
     for (const [name, raw] of dict.getRawEntries()) {
       if (this.visits-- <= 0) {
         this.unknown(
@@ -274,11 +284,11 @@ class PdfAContentInspection {
         );
         return;
       }
-      this.content([raw], `${path}/${name.slice(0, 64)}`);
+      this.content([raw], `${path}/${name.slice(0, 64)}`, usageEstablished);
     }
   }
 
-  content(refs, path) {
+  content(refs, path, usageEstablished = true) {
     if (refs.length > MAX_VISITS || this.tokens <= 0) {
       this.unknown(
         IDS,
@@ -339,11 +349,47 @@ class PdfAContentInspection {
     const noteToken = (id, status, offset, detail) => {
       this.note(id, status, `${path}, dekodiertes Byte ${offset}`, detail);
     };
+    // Each content stream has its own graphics-state stack. The parts of a
+    // page's /Contents array form one stream, including its q and Q operators.
+    let depth = 0;
     const scanned = inspectPdfAInlineImageFilters(
       data,
       this.tokens,
       token => inspectPdfAHexString(token, noteToken),
-      noteToken
+      noteToken,
+      (operator, offset) => {
+        // The non-null entries are the PDF 1.7 operators from Annex A.
+        if (!EvaluatorPreprocessor.opMap[operator]) {
+          // A010 exempts unreferenced named resources from 6.2.2 while
+          // retaining the file-structure rules, including the q/Q limit.
+          noteToken(
+            DEFINED_OPERATORS,
+            usageEstablished ? "fail" : "unknown",
+            offset,
+            usageEstablished
+              ? `Undefined PDF content operator ${JSON.stringify(operator)}.`
+              : `The use of a resource with operator ${JSON.stringify(operator)} could not be established.`
+          );
+        } else {
+          noteToken(
+            DEFINED_OPERATORS,
+            "pass",
+            offset,
+            "Defined PDF content operator."
+          );
+        }
+        if (operator === "q") {
+          depth++;
+          noteToken(
+            GRAPHICS_STACK,
+            depth > MAX_GRAPHICS_STACK ? "fail" : "pass",
+            offset,
+            `Graphics-state save at depth ${depth}; the maximum is ${MAX_GRAPHICS_STACK}.`
+          );
+        } else if (operator === "Q") {
+          depth = Math.max(0, depth - 1);
+        }
+      }
     );
     this.tokens -= scanned.tokens;
     this.counts.inlineImages += scanned.images;
@@ -374,8 +420,8 @@ class PdfAContentInspection {
   }
 }
 
-function inspectPdfAContent(xref, trusted) {
-  const inspection = new PdfAContentInspection(xref);
+function inspectPdfAContent(xref, trusted, usedForms = new Set()) {
+  const inspection = new PdfAContentInspection(xref, usedForms);
   if (trusted && !xref.encrypt) {
     inspection.visit(xref.trailer.getRaw("Root"), "/Root", 0);
   } else {

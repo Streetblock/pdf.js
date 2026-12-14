@@ -1181,15 +1181,15 @@ class PDFDocument {
       pdfXRef: trusted ? this.xref : null,
     });
     const document = inspectPdfADocument(this.xref, trusted);
-    const content = inspectPdfAContent(this.xref, trusted);
     const names = inspectPdfANames(this.xref, trusted);
     const metadata = inspectPdfAMetadata(this.xref, trusted);
     const embeddedFiles = inspectPdfAEmbeddedFiles(this.xref, trusted);
     const fonts = await inspectPdfAFonts(this.xref, trusted);
-    const { colors, transparency } = await inspectPdfAGraphics(
+    const { colors, transparency, usedForms } = await inspectPdfAGraphics(
       this.xref,
       trusted
     );
+    const content = inspectPdfAContent(this.xref, trusted, usedForms);
     if (!trusted) {
       return {
         version: 1,

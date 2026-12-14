@@ -165,6 +165,7 @@ class ColorInspection {
     this.pageNodes = new Set();
     this.resourceNodes = new Set();
     this.forms = new Set();
+    this.usedForms = new Set();
     this.output = null;
     this.pageUse = null;
     this.transparency = new TransparencyInspection(this, UNKNOWN);
@@ -753,6 +754,7 @@ class ColorInspection {
       return;
     }
     const entry = this.get(obj.dict, "Resources");
+    this.usedForms.add(obj.dict.objId || obj);
     const local = absent(entry) ? state?.pageResources : entry;
     // An appearance is independently composited and has its own resource scope.
     // Nested Forms in this scope cannot borrow resources from the page.
@@ -1263,6 +1265,7 @@ async function inspectPdfAGraphics(xref, trusted) {
   return {
     colors: inspection.finish(),
     transparency: inspection.transparency.finish(),
+    usedForms: inspection.usedForms,
   };
 }
 
