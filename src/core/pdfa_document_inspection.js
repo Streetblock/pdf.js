@@ -24,6 +24,9 @@ const MAX_VISITS = 16_384;
 const UNREADABLE = Symbol("unreadable");
 const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
 const DOCUMENT_METADATA = "6.6.2.1-1";
+const PAGE_BOX_SIZE = "6.1.13-11";
+const MIN_PAGE_EXTENT = 3;
+const MAX_PAGE_EXTENT = 14400;
 
 const ACTION_RULES = ["6.5.1-1", "6.5.1-2"];
 const ALTERNATE_PRESENTATIONS = "6.10-1";
@@ -53,6 +56,7 @@ const ANNOTATION_RULES = [
 ];
 const PAGE_RULES = [
   "PDF-PAGE-TREE",
+  PAGE_BOX_SIZE,
   "6.5.2-2",
   PRESENTATION_STEPS,
   ...ANNOTATION_RULES,
@@ -145,6 +149,33 @@ function sameReference(left, right) {
     right instanceof Ref &&
     left.num === right.num &&
     left.gen === right.gen
+  );
+}
+
+function extentInRange(first, second) {
+  if (Number.isSafeInteger(first) && Number.isSafeInteger(second)) {
+    const extent = Math.abs(first - second);
+    return extent >= MIN_PAGE_EXTENT && extent <= MAX_PAGE_EXTENT;
+  }
+  // Use the decimal values produced by the parser to avoid cancellation
+  // at a limit, e.g. a width of 4.1 - 1.1 in default user space units.
+  const coordinates = [first, second].map(value => {
+    const [significand, exponent = "0"] = value.toString().split("e");
+    const [integer, fraction = ""] = significand.split(".");
+    return {
+      digits: BigInt(integer + fraction),
+      exponent: Number(exponent) - fraction.length,
+    };
+  });
+  const commonExponent = Math.min(0, ...coordinates.map(p => p.exponent));
+  const [a, b] = coordinates.map(
+    p => p.digits * 10n ** BigInt(p.exponent - commonExponent)
+  );
+  const extent = a > b ? a - b : b - a;
+  const scale = 10n ** BigInt(-commonExponent);
+  return (
+    extent >= BigInt(MIN_PAGE_EXTENT) * scale &&
+    extent <= BigInt(MAX_PAGE_EXTENT) * scale
   );
 }
 
@@ -376,7 +407,7 @@ class PdfADocumentInspection {
     return value;
   }
 
-  pageNode(raw, parent, path, depth) {
+  pageNode(raw, parent, path, depth, inheritedBoxes = {}) {
     path = referenceLocation(path, raw);
     if (!this.take(PAGE_RULES, path, depth)) {
       return null;
@@ -407,29 +438,18 @@ class PdfADocumentInspection {
     this.pageNodes.add(dict);
     this.counts.pageTreeNodes++;
     const parentRef = dict.getRaw("Parent");
+    const parentMatches = isAbsent(parent)
+      ? isAbsent(parentRef)
+      : sameReference(parentRef, parent);
     this.check(
       "PDF-PAGE-TREE",
-      isAbsent(parent) ? isAbsent(parentRef) : sameReference(parentRef, parent),
+      parentMatches,
       `${path}/Parent`,
       "Page tree /Parent does not match its containing node."
     );
     const type = this.resolve(dict.getRaw("Type"));
-    if (!isAbsent(parent) && isName(type, "Page")) {
-      this.counts.pages++;
-      this.forbidActions("6.5.2-2", dict, ["AA"], path);
-      this.forbidEntry(PRESENTATION_STEPS, dict, "PresSteps", path);
-      this.additionalActions(dict, path);
-      this.pageAnnotations(dict.getRaw("Annots"), `${path}/Annots`);
-      if (!isAbsent(dict.getRaw("PresSteps"))) {
-        this.unknown(
-          ACTION_RULES,
-          `${path}/PresSteps`,
-          "Presentation navigation is outside the inspected action paths."
-        );
-      }
-      return 1;
-    }
-    if (!isName(type, "Pages")) {
+    const leaf = !isAbsent(parent) && isName(type, "Page");
+    if (!leaf && !isName(type, "Pages")) {
       if (type !== UNREADABLE) {
         this.check(
           "PDF-PAGE-TREE",
@@ -444,6 +464,39 @@ class PdfADocumentInspection {
         "Page tree node type does not establish its descendants."
       );
       return null;
+    }
+    // Only MediaBox and CropBox are inheritable (ISO 32000-1, Table 30).
+    // An inconsistent /Parent cannot establish which inherited box applies.
+    const unresolvedParent = { value: UNREADABLE, source: `${path}/Parent` };
+    const pageBoxes = {
+      MediaBox: this.pageBox(
+        dict,
+        "MediaBox",
+        path,
+        parentMatches ? inheritedBoxes.MediaBox : unresolvedParent
+      ),
+      CropBox: this.pageBox(
+        dict,
+        "CropBox",
+        path,
+        parentMatches ? inheritedBoxes.CropBox : unresolvedParent
+      ),
+    };
+    if (leaf) {
+      this.counts.pages++;
+      this.pageBoundaries(dict, pageBoxes, path);
+      this.forbidActions("6.5.2-2", dict, ["AA"], path);
+      this.forbidEntry(PRESENTATION_STEPS, dict, "PresSteps", path);
+      this.additionalActions(dict, path);
+      this.pageAnnotations(dict.getRaw("Annots"), `${path}/Annots`);
+      if (!isAbsent(dict.getRaw("PresSteps"))) {
+        this.unknown(
+          ACTION_RULES,
+          `${path}/PresSteps`,
+          "Presentation navigation is outside the inspected action paths."
+        );
+      }
+      return 1;
     }
     const kids = this.resolve(dict.getRaw("Kids"));
     if (!Array.isArray(kids)) {
@@ -482,7 +535,7 @@ class PdfADocumentInspection {
         childPath,
         "Page tree child is not an indirect reference."
       );
-      const leaves = this.pageNode(child, raw, childPath, depth + 1);
+      const leaves = this.pageNode(child, raw, childPath, depth + 1, pageBoxes);
       if (isAbsent(leaves)) {
         complete = false;
       } else {
@@ -506,6 +559,55 @@ class PdfADocumentInspection {
       );
     }
     return complete ? actual : null;
+  }
+
+  pageBox(dict, key, path, inherited) {
+    const raw = dict.getRaw(key);
+    const value = this.resolve(raw, true);
+    return isAbsent(value)
+      ? inherited
+      : { value, source: referenceLocation(`${path}/${key}`, raw) };
+  }
+
+  pageBoundaries(dict, boxes, path) {
+    // Check declared extents before clipping for presentation. An omitted
+    // CropBox defaults to MediaBox, and the other boxes default to CropBox,
+    // so the already inspected source rectangle determines their result.
+    this.checkPageBoundary("MediaBox", boxes.MediaBox, path);
+    if (boxes.CropBox) {
+      this.checkPageBoundary("CropBox", boxes.CropBox, path);
+    }
+    for (const key of ["BleedBox", "TrimBox", "ArtBox"]) {
+      const box = this.pageBox(dict, key, path);
+      if (box) {
+        this.checkPageBoundary(key, box, path);
+      }
+    }
+  }
+
+  checkPageBoundary(key, box, path) {
+    const location = `${path}/${key}`;
+    const value = box?.value;
+    const coordinates =
+      Array.isArray(value) && value.length === 4
+        ? value.map(raw => this.resolve(raw, true))
+        : null;
+    const source = box?.source ?? location;
+    if (!coordinates?.every(Number.isFinite)) {
+      this.unknown(
+        [PAGE_BOX_SIZE],
+        location,
+        `The page boundary at ${source} could not be established as a rectangle with four finite coordinates.`
+      );
+      return;
+    }
+    const [x1, y1, x2, y2] = coordinates;
+    this.check(
+      PAGE_BOX_SIZE,
+      extentInRange(x1, x2) && extentInRange(y1, y2),
+      location,
+      `The page boundary at ${source} must measure ${MIN_PAGE_EXTENT} through ${MAX_PAGE_EXTENT} default user space units on each axis.`
+    );
   }
 
   pageAnnotations(raw, path) {
