@@ -1184,12 +1184,17 @@ class PDFDocument {
     const names = inspectPdfANames(this.xref, trusted);
     const metadata = inspectPdfAMetadata(this.xref, trusted);
     const embeddedFiles = inspectPdfAEmbeddedFiles(this.xref, trusted);
-    const fonts = await inspectPdfAFonts(this.xref, trusted);
-    const { colors, transparency, usedForms } = await inspectPdfAGraphics(
+    const usedGlyphs = new Map();
+    const fonts = await inspectPdfAFonts(this.xref, trusted, usedGlyphs);
+    const { colors, transparency, usedForms, resourceDefaults } =
+      await inspectPdfAGraphics(this.xref, trusted);
+    const content = inspectPdfAContent(
       this.xref,
-      trusted
+      trusted,
+      usedForms,
+      usedGlyphs,
+      resourceDefaults
     );
-    const content = inspectPdfAContent(this.xref, trusted, usedForms);
     if (!trusted) {
       return {
         version: 1,

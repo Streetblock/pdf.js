@@ -14,6 +14,10 @@
  */
 
 import { Dict, isName, Ref } from "./primitives.js";
+import {
+  EXPLICIT_RESOURCES,
+  PdfAResourceInspection,
+} from "./pdfa_resource_inspection.js";
 import { HEX_STRING_RULES, inspectPdfAHexString } from "./pdfa_raw_syntax.js";
 import {
   readPdfAStreamBytes,
@@ -35,7 +39,8 @@ const TOKEN_RULES = [
   GRAPHICS_STACK,
   DEFINED_OPERATORS,
 ];
-const IDS = [...TOKEN_RULES, INLINE_FILTER];
+const STREAM_RULES = [...TOKEN_RULES, INLINE_FILTER];
+const IDS = [...STREAM_RULES, EXPLICIT_RESOURCES];
 const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
 const MAX_DEPTH = 64;
 const MAX_VISITS = 32_768;
@@ -46,12 +51,17 @@ const MAX_TOKENS = 250_000;
 const absent = value => value === undefined || value === null;
 
 class PdfAContentInspection {
-  constructor(xref, usedForms) {
+  constructor(xref, usedForms, usedGlyphs) {
     this.xref = xref;
     this.usedForms = usedForms;
+    this.usedGlyphs = usedGlyphs;
+    this.resources = new PdfAResourceInspection(
+      raw => this.resolve(raw),
+      usedForms
+    );
     this.checks = new Map();
     this.objects = new Set();
-    this.streams = new Set();
+    this.streams = new Map();
     this.patternResources = new Set();
     this.visits = MAX_VISITS;
     this.tokens = MAX_TOKENS;
@@ -90,7 +100,10 @@ class PdfAContentInspection {
     }
     const value = this.resolve(raw);
     if (value === UNREADABLE_PDF_A_OBJECT) {
-      this.unknown(IDS, path, "A document object could not be resolved.");
+      const rules = /^\/Root$|\/(?:Pages|Kids)(?:\[\d+\])?$/.test(path)
+        ? IDS
+        : STREAM_RULES;
+      this.unknown(rules, path, "A document object could not be resolved.");
       return;
     }
     const object = value instanceof BaseStream ? value.dict : value;
@@ -141,7 +154,10 @@ class PdfAContentInspection {
       absent(subtype) &&
       this.resolve(dict.getRaw("PatternType")) === 1;
     if (form || tiling) {
-      this.content([value], path, this.usedForms.has(dict.objId || value));
+      this.content([value], path, {
+        owner: dict,
+        usageEstablished: this.usedForms.has(dict.objId || value),
+      });
     }
     if (
       form ||
@@ -157,7 +173,8 @@ class PdfAContentInspection {
       if (!absent(contents)) {
         this.content(
           Array.isArray(contents) ? contents : [contents],
-          `${path}/Contents`
+          `${path}/Contents`,
+          { owner: dict }
         );
       }
       const annotations = this.resolve(dict.getRaw("Annots"));
@@ -188,7 +205,7 @@ class PdfAContentInspection {
     } else if (isName(subtype, "Type3")) {
       const procs = this.resolve(dict.getRaw("CharProcs"));
       if (procs instanceof Dict) {
-        this.streamDictionary(procs, `${path}/CharProcs`, false);
+        this.streamDictionary(procs, `${path}/CharProcs`, dict);
       } else {
         this.unknown(
           IDS,
@@ -236,7 +253,10 @@ class PdfAContentInspection {
       ) {
         const type = this.resolve(stream.dict.getRaw("Type"));
         if (absent(type) || isName(type, "Pattern")) {
-          this.content([stream], location, false);
+          this.content([stream], location, {
+            owner: stream.dict,
+            usageEstablished: false,
+          });
           this.patterns(stream.dict, location, depth + 1);
         }
       }
@@ -274,7 +294,7 @@ class PdfAContentInspection {
     }
   }
 
-  streamDictionary(dict, path, usageEstablished = true) {
+  streamDictionary(dict, path, font = null) {
     for (const [name, raw] of dict.getRawEntries()) {
       if (this.visits-- <= 0) {
         this.unknown(
@@ -284,52 +304,74 @@ class PdfAContentInspection {
         );
         return;
       }
-      this.content([raw], `${path}/${name.slice(0, 64)}`, usageEstablished);
+      this.content([raw], `${path}/${name.slice(0, 64)}`, { font });
     }
   }
 
-  content(refs, path, usageEstablished = true) {
+  content(
+    refs,
+    path,
+    { owner = null, usageEstablished = true, font = null } = {}
+  ) {
+    let operatorUseEstablished = usageEstablished && !font;
+    let resourceScope = owner
+      ? this.resources.scope(owner, usageEstablished)
+      : null;
+    const incomplete = detail => {
+      this.unknown(STREAM_RULES, path, detail);
+      if (resourceScope) {
+        this.resources.note(resourceScope, "unknown", path, detail);
+      } else if (usageEstablished && !font) {
+        this.unknown([EXPLICIT_RESOURCES], path, detail);
+      }
+    };
     if (refs.length > MAX_VISITS || this.tokens <= 0) {
-      this.unknown(
-        IDS,
-        path,
-        "The content stream inspection limit was reached."
-      );
+      incomplete("The content stream inspection limit was reached.");
       return;
     }
     const parts = [];
     let length = 0;
     for (const raw of refs) {
       if (this.visits-- <= 0) {
-        this.unknown(
-          IDS,
-          path,
-          "The content stream inspection limit was reached."
-        );
+        incomplete("The content stream inspection limit was reached.");
         return;
       }
       const stream = this.resolve(raw);
       if (!(stream instanceof BaseStream) || !(stream.dict instanceof Dict)) {
-        this.unknown(IDS, path, "A PDF content stream could not be resolved.");
+        incomplete("A PDF content stream could not be resolved.");
         return;
       }
       const identity = stream.dict.objId || stream;
-      if (refs.length === 1 && this.streams.has(identity)) {
-        return;
+      const resourceOwner = owner || font || stream.dict;
+      const ownerIdentity = resourceOwner.objId || resourceOwner;
+      if (!resourceScope) {
+        const used = font
+          ? this.usedGlyphs.get(ownerIdentity)?.has(identity)
+          : usageEstablished;
+        resourceScope = this.resources.scope(resourceOwner, used, !!font);
+        operatorUseEstablished = used;
+      }
+      let streams;
+      if (refs.length === 1) {
+        streams = this.streams.get(ownerIdentity);
+        if (streams?.has(identity)) {
+          return;
+        }
       }
       const allowance = Math.min(MAX_CONTENT_BYTES - length, this.bytes);
       const bytes = readPdfAStreamBytes(this.xref, stream, allowance);
       this.bytes -= bytes ? bytes.length : allowance;
       if (!bytes) {
-        this.unknown(
-          IDS,
-          path,
+        incomplete(
           "PDF content bytes could not be decoded within the inspection limits."
         );
         return;
       }
       if (refs.length === 1) {
-        this.streams.add(identity);
+        if (!streams) {
+          this.streams.set(ownerIdentity, (streams = new Set()));
+        }
+        streams.add(identity);
       }
       this.counts.decodedContentStreams++;
       parts.push(bytes);
@@ -346,31 +388,37 @@ class PdfAContentInspection {
         offset += bytes.length;
       }
     }
-    const noteToken = (id, status, offset, detail) => {
-      this.note(id, status, `${path}, dekodiertes Byte ${offset}`, detail);
-    };
+    const tokenLocation = offset => `${path}, dekodiertes Byte ${offset}`;
+    const noteToken = (id, status, offset, detail) =>
+      this.note(id, status, tokenLocation(offset), detail);
     // Each content stream has its own graphics-state stack. The parts of a
     // page's /Contents array form one stream, including its q and Q operators.
     let depth = 0;
-    const scanned = inspectPdfAInlineImageFilters(
-      data,
-      this.tokens,
-      token => inspectPdfAHexString(token, noteToken),
-      noteToken,
-      (operator, offset) => {
+    const scanned = inspectPdfAInlineImageFilters(data, this.tokens, {
+      onHexString: token => inspectPdfAHexString(token, noteToken),
+      onScalarFinding: noteToken,
+      onInlineImage: (dict, offset) =>
+        this.resources.inlineImage(resourceScope, dict, tokenLocation(offset)),
+      onOperator: (operator, offset, operands) => {
         // The non-null entries are the PDF 1.7 operators from Annex A.
         if (!EvaluatorPreprocessor.opMap[operator]) {
           // A010 exempts unreferenced named resources from 6.2.2 while
           // retaining the file-structure rules, including the q/Q limit.
           noteToken(
             DEFINED_OPERATORS,
-            usageEstablished ? "fail" : "unknown",
+            operatorUseEstablished ? "fail" : "unknown",
             offset,
-            usageEstablished
+            operatorUseEstablished
               ? `Undefined PDF content operator ${JSON.stringify(operator)}.`
               : `The use of a resource with operator ${JSON.stringify(operator)} could not be established.`
           );
         } else {
+          this.resources.operator(
+            resourceScope,
+            operator,
+            operands,
+            tokenLocation(offset)
+          );
           noteToken(
             DEFINED_OPERATORS,
             "pass",
@@ -389,8 +437,8 @@ class PdfAContentInspection {
         } else if (operator === "Q") {
           depth = Math.max(0, depth - 1);
         }
-      }
-    );
+      },
+    });
     this.tokens -= scanned.tokens;
     this.counts.inlineImages += scanned.images;
     const { id, status, detail, offset } = scanned.finding;
@@ -401,15 +449,23 @@ class PdfAContentInspection {
       detail
     );
     if (!scanned.complete) {
-      this.unknown(
-        TOKEN_RULES,
-        path,
-        "The content stream could not be fully tokenized."
-      );
+      const incompleteDetail =
+        "The content stream could not be fully tokenized.";
+      this.unknown(TOKEN_RULES, path, incompleteDetail);
+      this.resources.note(resourceScope, "unknown", path, incompleteDetail);
     }
   }
 
   finish() {
+    const evidence = this.resources.finish();
+    if (evidence) {
+      this.note(
+        evidence.id,
+        evidence.status,
+        evidence.location,
+        evidence.detail
+      );
+    }
     return {
       checks: IDS.map(
         id =>
@@ -420,8 +476,14 @@ class PdfAContentInspection {
   }
 }
 
-function inspectPdfAContent(xref, trusted, usedForms = new Set()) {
-  const inspection = new PdfAContentInspection(xref, usedForms);
+function inspectPdfAContent(
+  xref,
+  trusted,
+  usedForms = new Set(),
+  usedGlyphs = new Map(),
+  resourceDefaults = []
+) {
+  const inspection = new PdfAContentInspection(xref, usedForms, usedGlyphs);
   if (trusted && !xref.encrypt) {
     inspection.visit(xref.trailer.getRaw("Root"), "/Root", 0);
   } else {
@@ -430,6 +492,9 @@ function inspectPdfAContent(xref, trusted, usedForms = new Set()) {
       "/Root",
       "The effective document content could not be established."
     );
+  }
+  for (const { id, status, location, detail } of resourceDefaults) {
+    inspection.note(id, status, location, detail);
   }
   return inspection.finish();
 }

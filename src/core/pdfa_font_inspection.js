@@ -122,8 +122,9 @@ function trueTypeGlyphCount(bytes) {
 }
 
 class PdfAFontInspection {
-  constructor(xref) {
+  constructor(xref, usedGlyphs) {
     this.xref = xref;
+    this.usedGlyphs = usedGlyphs;
     this.checks = new Map();
     this.pageNodes = new Set();
     this.activeStreams = new Set();
@@ -840,6 +841,15 @@ class PdfAFontInspection {
       );
       return;
     }
+    if (this.usedGlyphs) {
+      const owner = font.objId || font;
+      let glyphs = this.usedGlyphs.get(owner);
+      if (!glyphs) {
+        glyphs = new Set();
+        this.usedGlyphs.set(owner, glyphs);
+      }
+      glyphs.add(procedure.dict?.objId || procedure);
+    }
     const bytes = await this.bytes(procedure);
     if (!bytes?.length) {
       this.unknown(path, "The Type 3 glyph procedure could not be read.", [
@@ -1006,8 +1016,8 @@ class PdfAFontInspection {
   }
 }
 
-async function inspectPdfAFonts(xref, trusted) {
-  const inspection = new PdfAFontInspection(xref);
+async function inspectPdfAFonts(xref, trusted, usedGlyphs = null) {
+  const inspection = new PdfAFontInspection(xref, usedGlyphs);
   if (!trusted || xref.encrypt) {
     inspection.unknown(
       "/Root",

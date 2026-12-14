@@ -23,8 +23,13 @@ import {
   Ref,
 } from "./primitives.js";
 import { Lexer, Parser } from "./parser.js";
+import {
+  resolvePdfAObject,
+  UNREADABLE_PDF_A_OBJECT,
+} from "./pdfa_object_inspection.js";
 import { BaseStream } from "./base_stream.js";
 import { EvaluatorPreprocessor } from "./evaluator.js";
+import { EXPLICIT_RESOURCES } from "./pdfa_resource_inspection.js";
 import { FlateStream } from "./flate_stream.js";
 import { MissingDataException } from "./core_utils.js";
 import { readFlate } from "./pdfa_xref_inspection.js";
@@ -606,12 +611,84 @@ class ColorInspection {
     }
   }
 
-  async paint(space, path) {
+  inheritedResources(owner, fallback) {
+    const local = resolvePdfAObject(this.xref, owner.getRaw("Resources"));
+    return absent(local) ? (fallback ?? null) : null;
+  }
+
+  inheritedDefault(resources, name) {
+    const spaces =
+      resources instanceof Dict
+        ? resolvePdfAObject(this.xref, resources.getRaw("ColorSpace"))
+        : resources;
+    if (absent(spaces)) {
+      return null;
+    }
+    return spaces instanceof Dict
+      ? resolvePdfAObject(this.xref, spaces.getRaw(name))
+      : UNREADABLE_PDF_A_OBJECT;
+  }
+
+  checkInheritedDefault(device, resources, path) {
+    if (!device || absent(resources)) {
+      return;
+    }
+    const name = device.substitute;
+    const value = this.inheritedDefault(resources, name);
+    if (!absent(value)) {
+      // ISO 19005-3, 6.2.2 as clarified by PDF Association TechNote 0010 A028.
+      const unreadable = value === UNREADABLE_PDF_A_OBJECT;
+      this.note(
+        EXPLICIT_RESOURCES,
+        unreadable ? "unknown" : "fail",
+        at(path, name),
+        unreadable
+          ? `The inherited /${name} substitution could not be resolved.`
+          : `/${name} is used from inherited resources without an explicit local /Resources entry.`
+      );
+    }
+  }
+
+  checkGroupDefault(owner, resources, path) {
+    if (absent(resources)) {
+      return;
+    }
+    const group = this.get(owner, "Group");
+    const space = group instanceof Dict ? this.get(group, "CS") : null;
+    if (space instanceof Name) {
+      this.checkInheritedDefault(
+        DEVICES.get(space.name),
+        resources,
+        at(path, "Group/CS")
+      );
+    }
+  }
+
+  unknownInheritedDefaults(resources, path) {
+    if (
+      !absent(resources) &&
+      [...DEVICES.values()].some(
+        ({ substitute }) =>
+          !absent(this.inheritedDefault(resources, substitute))
+      )
+    ) {
+      this.note(
+        EXPLICIT_RESOURCES,
+        "unknown",
+        path,
+        "Incomplete graphics inspection could not establish whether an inherited default color space is used."
+      );
+    }
+  }
+
+  async paint(space, path, inheritedResources = null) {
     if (space?.pattern) {
+      this.unknownInheritedDefaults(inheritedResources, path);
       this.unavailable(path, "Pattern content is outside this inspection.");
       return;
     }
     if (space === UNKNOWN || !space) {
+      this.unknownInheritedDefaults(inheritedResources, path);
       this.unknown(
         path,
         "The color space used for painting could not be resolved."
@@ -622,7 +699,14 @@ class ColorInspection {
       return;
     }
     this.counts.deviceUses++;
-    const { device, resources } = space;
+    // A caller's selected paint survives a Form invocation. Its default
+    // substitution comes from the scope that originally selected the colour.
+    const {
+      device,
+      resources,
+      inheritedResources: selectionResources = inheritedResources,
+    } = space;
+    this.checkInheritedDefault(device, selectionResources, path);
     const raw = this.resource(resources, "ColorSpace", device.substitute);
     const alternative = absent(raw)
       ? null
@@ -691,7 +775,7 @@ class ColorInspection {
   async paintObject(state, kind, path, depth) {
     await this.composite(state, kind, path, depth);
     if (!state.ignoreColors || state[kind]?.pattern) {
-      await this.paint(state[kind], path);
+      await this.paint(state[kind], path, state.inheritedResources);
     }
   }
 
@@ -727,11 +811,12 @@ class ColorInspection {
         mask === true &&
         (!state.ignoreColors || state.fill?.pattern)
       ) {
-        await this.paint(state.fill, path);
+        await this.paint(state.fill, path, state.inheritedResources);
       } else if (mask !== true && !state.ignoreColors) {
         await this.paint(
           await this.color(this.get(obj.dict, "ColorSpace"), resources, path),
-          path
+          path,
+          state.inheritedResources
         );
       }
       return;
@@ -756,6 +841,10 @@ class ColorInspection {
     const entry = this.get(obj.dict, "Resources");
     this.usedForms.add(obj.dict.objId || obj);
     const local = absent(entry) ? state?.pageResources : entry;
+    const inheritedResources = this.inheritedResources(
+      obj.dict,
+      state?.pageResources
+    );
     // An appearance is independently composited and has its own resource scope.
     // Nested Forms in this scope cannot borrow resources from the page.
     state ??= this.initialState(local, null);
@@ -769,12 +858,13 @@ class ColorInspection {
         kind = "luminosity-mask";
       }
       const group = await this.transparency.group(obj.dict, local, path, kind);
-      const child = { ...state, maskSubtype: null };
+      const child = { ...state, maskSubtype: null, inheritedResources };
       if (group.status !== "absent") {
         this.useTransparency(group.status === "pass" ? true : UNKNOWN, path);
         await this.composite(state, "fill", path, depth);
         Object.assign(child, OPAQUE);
         if (group.hasColor === true && !state.ignoreColors) {
+          this.checkGroupDefault(obj.dict, inheritedResources, path);
           await this.paint(group.color, at(path, "Group/CS"));
         }
       }
@@ -785,6 +875,7 @@ class ColorInspection {
         }
         await this.content(bytes, local, child, path, depth);
       } else {
+        this.unknownInheritedDefaults(inheritedResources, path);
         this.unavailable(path, "Form content could not be read.");
       }
     } finally {
@@ -810,6 +901,7 @@ class ColorInspection {
           this.ops-- <= 0 ||
           (parser.buf1 instanceof Cmd && parser.buf1.cmd === "BI")
         ) {
+          this.unknownInheritedDefaults(state.inheritedResources, path);
           this.unavailable(
             path,
             "Inline images or the operation limit prevent complete inspection."
@@ -848,14 +940,17 @@ class ColorInspection {
         } else if (Object.hasOwn(SHORTCUTS, op)) {
           const kind = op === op.toUpperCase() ? "stroke" : "fill";
           state[kind] = args.every(Number.isFinite)
-            ? { device: DEVICES.get(SHORTCUTS[op]), resources }
+            ? {
+                device: DEVICES.get(SHORTCUTS[op]),
+                resources,
+                inheritedResources: state.inheritedResources,
+              }
             : UNKNOWN;
         } else if (op === "cs" || op === "CS") {
-          state[op === "cs" ? "fill" : "stroke"] = await this.color(
-            args[0],
-            resources,
-            location
-          );
+          const color = await this.color(args[0], resources, location);
+          state[op === "cs" ? "fill" : "stroke"] = color?.device
+            ? { ...color, inheritedResources: state.inheritedResources }
+            : color;
         } else if (["m", "l", "c", "v", "y", "re"].includes(op)) {
           hasPath = true;
         } else if (op === "n" || FILL.has(op) || STROKE.has(op)) {
@@ -951,12 +1046,20 @@ class ColorInspection {
             state.mode !== 7
           ) {
             const font = state.font;
+            const subtype =
+              font instanceof Dict ? this.get(font, "Subtype") : null;
             if (
               state.mode === UNKNOWN ||
-              !(font instanceof Dict) ||
-              !(this.get(font, "Subtype") instanceof Name) ||
-              isName(this.get(font, "Subtype"), "Type3")
+              !(subtype instanceof Name) ||
+              isName(subtype, "Type3")
             ) {
+              this.unknownInheritedDefaults(state.inheritedResources, location);
+              if (isName(subtype, "Type3")) {
+                this.unknownInheritedDefaults(
+                  this.inheritedResources(font, state.pageResources),
+                  location
+                );
+              }
               this.unavailable(
                 location,
                 "The text rendering mode or Type 3 graphics are outside this inspection."
@@ -975,6 +1078,7 @@ class ColorInspection {
         args.length = 0;
       }
       if (args.length || inText || stack.length) {
+        this.unknownInheritedDefaults(state.inheritedResources, path);
         this.unavailable(
           path,
           "The content stream ended in an incomplete graphics state."
@@ -984,6 +1088,7 @@ class ColorInspection {
       if (error instanceof MissingDataException) {
         throw error;
       }
+      this.unknownInheritedDefaults(state.inheritedResources, path);
       this.unavailable(
         path,
         "Unsupported or malformed content prevented complete graphics inspection."
@@ -1033,6 +1138,7 @@ class ColorInspection {
       return;
     }
     this.counts.pages++;
+    const inheritedResources = this.inheritedResources(node, inherited);
     this.pageUse = {
       transparent: false,
       location: null,
@@ -1046,9 +1152,10 @@ class ColorInspection {
         "page"
       );
       if (group.hasColor === true) {
+        this.checkGroupDefault(node, inheritedResources, path);
         await this.paint(group.color, at(path, "Group/CS"));
       }
-      await this.pageContents(node, resources, path, depth);
+      await this.pageContents(node, resources, inheritedResources, path, depth);
       await this.annotations(node, at(path, "Annots"), depth + 1);
       this.transparency.page(
         group,
@@ -1061,8 +1168,16 @@ class ColorInspection {
     }
   }
 
-  initialState(resources, pageResources = resources) {
-    const gray = { device: DEVICES.get("DeviceGray"), resources };
+  initialState(
+    resources,
+    pageResources = resources,
+    inheritedResources = null
+  ) {
+    const gray = {
+      device: DEVICES.get("DeviceGray"),
+      resources,
+      inheritedResources,
+    };
     return {
       ...OPAQUE,
       fill: gray,
@@ -1070,6 +1185,7 @@ class ColorInspection {
       mode: 0,
       font: null,
       pageResources,
+      inheritedResources,
     };
   }
 
@@ -1189,7 +1305,7 @@ class ColorInspection {
     }
   }
 
-  async pageContents(node, resources, path, depth) {
+  async pageContents(node, resources, inheritedResources, path, depth) {
     await this.resources(resources, at(path, "Resources"));
     const contents = this.get(node, "Contents");
     if (absent(contents)) {
@@ -1197,6 +1313,7 @@ class ColorInspection {
     }
     const streams = Array.isArray(contents) ? contents : [contents];
     if (streams.length > MAX_ITEMS) {
+      this.unknownInheritedDefaults(inheritedResources, path);
       this.unavailable(path, "The page contains too many content streams.");
       return;
     }
@@ -1205,6 +1322,7 @@ class ColorInspection {
     for (const stream of streams) {
       const bytes = await this.bytes(this.resolve(stream));
       if (!bytes || (length += bytes.length) > MAX_BYTES) {
+        this.unknownInheritedDefaults(inheritedResources, path);
         this.unavailable(path, "The complete page content could not be read.");
         return;
       }
@@ -1221,7 +1339,7 @@ class ColorInspection {
     await this.content(
       combined,
       resources,
-      this.initialState(resources),
+      this.initialState(resources, resources, inheritedResources),
       at(path, "Contents"),
       depth
     );
@@ -1240,6 +1358,11 @@ class ColorInspection {
       ),
       counts: this.counts,
     };
+  }
+
+  resourceDefaults() {
+    const finding = this.results.get(EXPLICIT_RESOURCES);
+    return finding ? [finding] : [];
   }
 }
 
@@ -1266,6 +1389,7 @@ async function inspectPdfAGraphics(xref, trusted) {
     colors: inspection.finish(),
     transparency: inspection.transparency.finish(),
     usedForms: inspection.usedForms,
+    resourceDefaults: inspection.resourceDefaults(),
   };
 }
 

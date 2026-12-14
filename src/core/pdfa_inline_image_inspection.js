@@ -326,17 +326,15 @@ class PdfAContentLexer extends PdfAScalarLexer {
 function inspectPdfAInlineImageFilters(
   bytes,
   remainingTokens = MAX_TOKENS,
-  onHexString = null,
-  onScalarFinding = null,
-  onOperator = null
+  { onHexString, onScalarFinding, onOperator, onInlineImage } = {}
 ) {
   let tokens = 0,
     images = 0,
-    operands = 0,
     atImage = false,
     complete = true,
     open,
     failure;
+  const operands = [];
   try {
     // The renderer's command map can split a single token such as qQ
     // into multiple known operators. Validation uses original token boundaries.
@@ -354,6 +352,7 @@ function inspectPdfAInlineImageFilters(
           return null;
         }
         images++;
+        onInlineImage?.(dict, offset);
         const result = { ...inspectInlineImageDictionary(dict), offset };
         if (result.status === "fail") {
           failure ??= result;
@@ -385,7 +384,7 @@ function inspectPdfAInlineImageFilters(
       tokens++;
       const operator = parser.buf1 instanceof Cmd ? parser.buf1.cmd : null;
       atImage = operator === "BI";
-      if (atImage && operands !== 0) {
+      if (atImage && operands.length) {
         throw new Error("An inline image cannot have content operands.");
       }
       if (UNEXPECTED_CONTENT_TOKENS.has(operator)) {
@@ -397,19 +396,19 @@ function inspectPdfAInlineImageFilters(
         if (offset > 0 && !isDelimiter(bytes[offset - 1])) {
           throw new Error("A content operator has no leading token boundary.");
         }
-        onOperator?.(operator, offset);
+        onOperator?.(operator, offset, operands);
       }
       const token = parser.getObj();
       if (token instanceof Ref) {
         throw new Error("A content operand is an indirect reference.");
       }
       if (atImage || token instanceof Cmd) {
-        operands = 0;
+        operands.length = 0;
       } else {
-        operands++;
+        operands.push(token);
       }
     }
-    if (operands !== 0) {
+    if (operands.length) {
       complete = false;
       open ??= finding(
         "unknown",
