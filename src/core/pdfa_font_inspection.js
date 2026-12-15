@@ -33,10 +33,15 @@ import {
   readPdfANamedEncodingCMap,
 } from "./pdfa_encoding_inspection.js";
 import {
+  readPdfASymbolicTrueType,
   readPdfATrueTypeUnicode,
   sfntSignature,
   trueTypeGlyphCount,
 } from "./pdfa_truetype_inspection.js";
+import {
+  readPdfAType1Encoding,
+  readPdfAType1Glyphs,
+} from "./pdfa_type1_inspection.js";
 import { BaseStream } from "./base_stream.js";
 import { EvaluatorPreprocessor } from "./evaluator.js";
 import { FlateStream } from "./flate_stream.js";
@@ -45,7 +50,6 @@ import { getEncoding } from "./encodings.js";
 import { isAdobeGlyphName } from "./glyphlist.js";
 import { MissingDataException } from "./core_utils.js";
 import { readFlate } from "./pdfa_xref_inspection.js";
-import { readPdfAType1Encoding } from "./pdfa_type1_inspection.js";
 import { resolvePdfAObject } from "./pdfa_object_inspection.js";
 import { Stream } from "./stream.js";
 
@@ -812,13 +816,14 @@ class PdfAFontInspection {
     const descriptor =
       isName(type, "TrueType") && this.field(font, "FontDescriptor");
     const flags = descriptor instanceof Dict && this.field(descriptor, "Flags");
-    const nonSymbolic =
-      Number.isInteger(flags) &&
-      (flags & (FontFlags.Symbolic | FontFlags.Nonsymbolic)) ===
-        FontFlags.Nonsymbolic;
-    const usesNativeType1 =
-      encodingInfo?.implicitBase &&
-      (isName(type, "Type1") || isName(type, "MMType1"));
+    const category =
+      Number.isInteger(flags) && flags >= 0 && flags <= 0xffffffff
+        ? flags & (FontFlags.Symbolic | FontFlags.Nonsymbolic)
+        : 0;
+    const nonSymbolic = category === FontFlags.Nonsymbolic;
+    const symbolic = category === FontFlags.Symbolic;
+    const type1 = isName(type, "Type1") || isName(type, "MMType1");
+    const usesNativeType1 = type1 && encodingInfo?.implicitBase;
     const usesNativeTrueType =
       nonSymbolic &&
       encodingInfo &&
@@ -839,9 +844,14 @@ class PdfAFontInspection {
       cidUnicode,
       cidUnicodeComplete,
       nonSymbolic,
+      symbolic,
       usesNativeType1,
       usesNativeTrueType,
+      inspectSimpleGlyphs:
+        symbolic ||
+        (type1 && (encodingInfo?.predefined || encodingInfo?.implicitBase)),
       nativeUnicode: undefined,
+      simpleGlyph: undefined,
       program: null,
     };
   }
@@ -852,7 +862,7 @@ class PdfAFontInspection {
     }
     let status = "unknown";
     let glyphCount = null;
-    let nativeSource = null;
+    let source = null;
     if (!(info.target instanceof Dict)) {
       return (info.program = { status, glyphCount });
     }
@@ -920,18 +930,21 @@ class PdfAFontInspection {
               if (programPresent) {
                 status = "pass";
                 if (
-                  (info.usesNativeType1 || info.usesNativeTrueType) &&
+                  (info.usesNativeType1 ||
+                    info.usesNativeTrueType ||
+                    info.inspectSimpleGlyphs) &&
                   this.usesSupportedFilter(stream)
                 ) {
                   const format =
                     key === "FontFile"
                       ? "Type1"
                       : this.field(stream.dict, "Subtype")?.name;
-                  nativeSource = {
-                    bytes,
-                    format,
-                    length1: this.field(stream.dict, "Length1"),
-                  };
+                  source = { bytes, format };
+                  if (format === "Type1") {
+                    source.length1 = this.field(stream.dict, "Length1");
+                    source.length2 = this.field(stream.dict, "Length2");
+                    source.length3 = this.field(stream.dict, "Length3");
+                  }
                 }
               }
             }
@@ -941,19 +954,26 @@ class PdfAFontInspection {
         }
       }
     }
-    return (info.program = { status, glyphCount, nativeSource });
+    return (info.program = { status, glyphCount, source });
+  }
+
+  type1Names(source) {
+    if (source.names === undefined) {
+      const { bytes, format, length1 } = source;
+      source.names = readPdfAType1Encoding(bytes, format, length1);
+    }
+    return source.names;
   }
 
   async readNativeUnicode(info) {
-    const { nativeSource } = await this.embedded(info);
-    if (!nativeSource) {
+    const { source } = await this.embedded(info);
+    if (!source) {
       return null;
     }
-    const { bytes, format, length1 } = nativeSource;
     const { encodingInfo } = info;
     if (info.usesNativeTrueType) {
       const readCode = readPdfATrueTypeUnicode(
-        bytes,
+        source.bytes,
         code => encodingInfo.names[code],
         { nativeEncoding: encodingInfo.nativeEncoding }
       );
@@ -968,7 +988,7 @@ class PdfAFontInspection {
         })
       );
     }
-    const names = readPdfAType1Encoding(bytes, format, length1);
+    const names = this.type1Names(source);
     if (!names) {
       return null;
     }
@@ -978,6 +998,41 @@ class PdfAFontInspection {
         return "unknown";
       }
       return isAdobeGlyphName(name) ? "pass" : "fail";
+    };
+  }
+
+  async readSimpleGlyphs(info) {
+    const { source } = await this.embedded(info);
+    if (!source) {
+      return null;
+    }
+    const { bytes, format, length1, length2, length3 } = source;
+    if (info.symbolic) {
+      const cmap = readPdfASymbolicTrueType(bytes);
+      if (!cmap) {
+        return null;
+      }
+      return code => {
+        const gid = cmap.glyphIndex(code);
+        return gid === null ? null : { present: gid !== 0, notdef: gid === 0 };
+      };
+    }
+    if (format !== "Type1") {
+      return null;
+    }
+    const nativeNames = info.usesNativeType1 ? this.type1Names(source) : null;
+    const { names } = info.encodingInfo;
+    const glyphs = readPdfAType1Glyphs(bytes, length1, length2, length3);
+    return code => {
+      const name = names[code] || nativeNames?.[code];
+      if (!name) {
+        return null;
+      }
+      const notdef = name === ".notdef";
+      return {
+        present: glyphs ? !notdef && glyphs.has(name) : undefined,
+        notdef,
+      };
     };
   }
 
@@ -1033,6 +1088,7 @@ class PdfAFontInspection {
       encodingInfo,
       type,
       nonSymbolic,
+      symbolic,
       cidUnicode,
       cidUnicodeComplete,
     } = info;
@@ -1056,7 +1112,10 @@ class PdfAFontInspection {
       );
       return;
     }
-    if (!unicode || (unicode.map && !unicode.map.contains(code, length))) {
+    if (
+      !unicode ||
+      (!symbolic && unicode.map && !unicode.map.contains(code, length))
+    ) {
       this.unknown(
         path,
         "No complete Unicode mapping could be verified for this used source code.",
@@ -1070,7 +1129,8 @@ class PdfAFontInspection {
     // from a substituted font or heuristic glyph-name conversion.
     const name = encodingInfo?.names[code];
     const declared =
-      encodingInfo?.predefined || encodingInfo?.differencesByCode.has(code);
+      !symbolic &&
+      (encodingInfo?.predefined || encodingInfo?.differencesByCode.has(code));
     const glyphListApplies =
       isName(type, "Type1") || isName(type, "MMType1") || isName(type, "Type3");
     const fallback =
@@ -1081,6 +1141,7 @@ class PdfAFontInspection {
     const cidValue =
       sourceCid !== undefined ? cidUnicode?.(sourceCid) : undefined;
     const missing =
+      symbolic ||
       unicode.needsExplicitMap ||
       (cidUnicode && cidUnicodeComplete && cidValue === undefined) ||
       nativeStatus === "fail" ||
@@ -1108,7 +1169,9 @@ class PdfAFontInspection {
         UNICODE,
         "fail",
         path,
-        `Used source code <${code.toString(16).padStart(length * 2, "0")}> has no usable Unicode mapping.`
+        symbolic
+          ? `Used symbolic TrueType code <${code.toString(16).padStart(2, "0")}> is missing its required ToUnicode mapping.`
+          : `Used source code <${code.toString(16).padStart(length * 2, "0")}> has no usable Unicode mapping.`
       );
       this.note(
         UNICODE_VALUE,
@@ -1342,13 +1405,17 @@ class PdfAFontInspection {
           }
           continue;
         }
-        const name = info.encodingInfo?.names[code];
-        if (name === ".notdef") {
+        if (info.inspectSimpleGlyphs && info.simpleGlyph === undefined) {
+          info.simpleGlyph = await this.readSimpleGlyphs(info);
+        }
+        const glyph = info.simpleGlyph?.(code);
+        const name = info.symbolic ? null : info.encodingInfo?.names[code];
+        if (name === ".notdef" || glyph?.notdef) {
           this.note(
             NOTDEF,
             "fail",
             path,
-            "The shown character explicitly references .notdef."
+            "The original font encoding selects .notdef for the shown character."
           );
         } else if (type3 && name) {
           this.note(
@@ -1356,6 +1423,13 @@ class PdfAFontInspection {
             "pass",
             path,
             "The Type 3 encoding selects a named glyph."
+          );
+        } else if (glyph?.present) {
+          this.note(
+            NOTDEF,
+            "pass",
+            path,
+            "The original font encoding selects a defined glyph other than .notdef."
           );
         } else {
           this.unknown(
@@ -1366,6 +1440,15 @@ class PdfAFontInspection {
         }
         if (visible && type3) {
           await this.showType3(name, font, state, path, depth);
+        } else if (visible && glyph?.present !== undefined) {
+          this.note(
+            GLYPH,
+            glyph.present ? "pass" : "fail",
+            path,
+            glyph.present
+              ? "The original embedded font program defines the selected glyph."
+              : "The original embedded font program does not define a usable glyph for the shown character."
+          );
         } else if (program?.status === "pass") {
           this.unknown(
             path,

@@ -19,6 +19,7 @@ import { MacStandardGlyphOrdering } from "./fonts_utils.js";
 
 const MAX_SFNT_TABLES = 256;
 const MAX_CMAP_RECORDS = 256;
+const WINDOWS_SYMBOL_PAGES = new Set([0x00, 0xf0, 0xf1, 0xf2]);
 const macintosh = new TextDecoder("macintosh");
 
 // ISO 32000-1, Table 115: these Macintosh Roman glyph names differ from
@@ -126,7 +127,7 @@ function trueTypeGlyphCount(bytes) {
   return readGlyphCount(readSfntTables(bytes));
 }
 
-function readFormat4(view) {
+function readFormat4(view, windowsSymbol) {
   const count = view.getUint16(6) / 2;
   const startAt = 16 + 2 * count;
   const deltaAt = startAt + 2 * count;
@@ -141,6 +142,7 @@ function readFormat4(view) {
     return null;
   }
   let previous = -1;
+  let symbolPage;
   for (let i = 0; i < count; i++) {
     const start = view.getUint16(startAt + 2 * i);
     const end = view.getUint16(14 + 2 * i);
@@ -157,9 +159,20 @@ function readFormat4(view) {
     ) {
       return null;
     }
+    if (windowsSymbol && start !== 0xffff) {
+      const page = start >>> 8;
+      if (
+        !WINDOWS_SYMBOL_PAGES.has(page) ||
+        page !== end >>> 8 ||
+        (symbolPage !== undefined && symbolPage !== page)
+      ) {
+        return null;
+      }
+      symbolPage = page;
+    }
     previous = end;
   }
-  return code => {
+  function lookup(code) {
     let low = 0;
     let high = count - 1;
     while (low <= high) {
@@ -183,10 +196,18 @@ function readFormat4(view) {
       }
     }
     return 0;
-  };
+  }
+  if (!windowsSymbol) {
+    return lookup;
+  }
+  // ISO 32000-1, 9.6.6.4: a (3, 0) subtable prefixes all PDF bytes
+  // with the high byte of its one symbol page. FFFF is only a terminator.
+  return lookup(0xffff) === 0
+    ? code => lookup(((symbolPage ?? 0) << 8) | code)
+    : null;
 }
 
-function readCmapSubtable(cmap, offset, mac) {
+function readCmapSubtable(cmap, offset, kind) {
   if (offset + 6 > cmap.byteLength) {
     return null;
   }
@@ -197,12 +218,12 @@ function readCmapSubtable(cmap, offset, mac) {
   }
   const view = new DataView(cmap.buffer, cmap.byteOffset + offset, length);
   if (format === 4 && length >= 24 && length % 2 === 0) {
-    return readFormat4(view);
+    return readFormat4(view, kind === "symbol");
   }
-  if (mac && format === 0 && length === 262) {
+  if (kind === "mac" && format === 0 && length === 262) {
     return code => (code < 256 ? view.getUint8(6 + code) : 0);
   }
-  if (mac && format === 6 && length >= 10) {
+  if (kind === "mac" && format === 6 && length >= 10) {
     const start = view.getUint16(6);
     const count = view.getUint16(8);
     if (length === 10 + count * 2 && start + count <= 256) {
@@ -215,7 +236,7 @@ function readCmapSubtable(cmap, offset, mac) {
   return null;
 }
 
-function readCmap(cmap, nativeEncoding) {
+function readCmapDirectory(cmap) {
   if (!cmap || cmap.byteLength < 4 || cmap.getUint16(0) !== 0) {
     return null;
   }
@@ -224,21 +245,29 @@ function readCmap(cmap, nativeEncoding) {
   if (!count || count > MAX_CMAP_RECORDS || directoryEnd > cmap.byteLength) {
     return null;
   }
-  let mac, windows;
+  let mac, symbol, windows;
   for (let at = 4; at < directoryEnd; at += 8) {
     const platform = cmap.getUint16(at);
     const encoding = cmap.getUint16(at + 2);
     const offset = cmap.getUint32(at + 4);
-    if (nativeEncoding && platform === 3 && encoding === 0) {
-      // The Windows Symbol code does not establish a Unicode value.
-      return null;
-    }
     if (platform === 1 && encoding === 0) {
       mac = mac === undefined ? offset : null;
+    } else if (platform === 3 && encoding === 0) {
+      symbol = symbol === undefined ? offset : null;
     } else if (platform === 3 && encoding === 1) {
       windows = windows === undefined ? offset : null;
     }
   }
+  return { directoryEnd, mac, symbol, windows };
+}
+
+function readCmap(cmap, nativeEncoding) {
+  const directory = readCmapDirectory(cmap);
+  if (!directory || (nativeEncoding && directory.symbol !== undefined)) {
+    // The Windows Symbol code does not establish a Unicode value.
+    return null;
+  }
+  const { directoryEnd, mac, windows } = directory;
   const usesMac = nativeEncoding || windows === undefined;
   const offset = usesMac ? mac : windows;
   if (offset === undefined) {
@@ -247,7 +276,7 @@ function readCmap(cmap, nativeEncoding) {
   if (offset === null || offset < directoryEnd) {
     return null;
   }
-  const lookup = readCmapSubtable(cmap, offset, usesMac);
+  const lookup = readCmapSubtable(cmap, offset, usesMac ? "mac" : "windows");
   return lookup && { lookup, usesMac };
 }
 
@@ -310,21 +339,13 @@ function readPostGlyphs(post, count) {
   return glyphs;
 }
 
-// A string proves a Unicode mapping, undefined is a verified absence, and
-// null indicates unsupported or unverified input. Only original, embedded
-// non-symbolic TrueType programs are passed to this reader.
-function readPdfATrueTypeUnicode(
-  bytes,
-  getName,
-  { nativeEncoding = false } = {}
-) {
+function readOriginalTrueType(bytes) {
   const tables = readSfntTables(bytes);
   const count = readGlyphCount(tables);
   if (!count) {
     return null;
   }
-  // The glyph count is also useful to other inspection rules. For Unicode
-  // inference require that the source tables occupy disjoint file ranges.
+  // An original encoding must come from disjoint sfnt table ranges.
   const nonempty = [...tables.values()].filter(table => table.byteLength);
   nonempty.sort((a, b) => a.byteOffset - b.byteOffset);
   let end = bytes.byteOffset + 12 + tables.size * 16;
@@ -334,6 +355,52 @@ function readPdfATrueTypeUnicode(
     }
     end = table.byteOffset + table.byteLength;
   }
+  return { tables, count };
+}
+
+function readPdfASymbolicTrueType(bytes) {
+  const source = readOriginalTrueType(bytes);
+  const cmap = source?.tables.get("cmap");
+  const directory = readCmapDirectory(cmap);
+  if (!directory) {
+    return null;
+  }
+  const { directoryEnd, mac, symbol } = directory;
+  const usesMac = symbol === undefined;
+  const offset = usesMac ? mac : symbol;
+  if (!Number.isInteger(offset) || offset < directoryEnd) {
+    return null;
+  }
+  const lookup = readCmapSubtable(cmap, offset, usesMac ? "mac" : "symbol");
+  if (!lookup) {
+    return null;
+  }
+  return {
+    // GID 0 confirms an unmapped code. An index beyond the original glyph
+    // count is malformed, and these glyph indexes provide no Unicode value.
+    glyphIndex(code) {
+      if (!Number.isInteger(code) || code < 0 || code > 255) {
+        return null;
+      }
+      const gid = lookup(code);
+      return gid < source.count ? gid : null;
+    },
+  };
+}
+
+// A string proves a Unicode mapping, undefined is a verified absence, and
+// null indicates unsupported or unverified input. Only original, embedded
+// non-symbolic TrueType programs are passed to this reader.
+function readPdfATrueTypeUnicode(
+  bytes,
+  getName,
+  { nativeEncoding = false } = {}
+) {
+  const source = readOriginalTrueType(bytes);
+  if (!source) {
+    return null;
+  }
+  const { tables, count } = source;
   const cmap = readCmap(tables.get("cmap"), nativeEncoding);
   if (cmap === null || (nativeEncoding && !cmap)) {
     return null;
@@ -378,4 +445,9 @@ function readPdfATrueTypeUnicode(
   };
 }
 
-export { readPdfATrueTypeUnicode, sfntSignature, trueTypeGlyphCount };
+export {
+  readPdfASymbolicTrueType,
+  readPdfATrueTypeUnicode,
+  sfntSignature,
+  trueTypeGlyphCount,
+};

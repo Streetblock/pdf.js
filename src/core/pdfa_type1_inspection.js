@@ -21,6 +21,7 @@ import {
 import { ExpertEncoding, StandardEncoding } from "./encodings.js";
 import { bytesToString } from "../shared/util.js";
 import { CFFStandardStrings } from "./cff_parser.js";
+import { decryptType1Eexec } from "./type1_parser.js";
 
 const GLYPH_NAME = /^[\w.-]{1,127}$/;
 const PS_NUMBER = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:E[+-]?\d+)?$/i;
@@ -44,46 +45,134 @@ const PS_ENCODING_WORDS = new Set([
   "/put",
   "/readonly",
 ]);
+const STEM_SNAP_WORDS = new Set([
+  "/copy",
+  "/exec",
+  "/get",
+  "/if",
+  "/ifelse",
+  "/known",
+  "/lt",
+  "/pop",
+  "/systemdict",
+  "/true",
+]);
+const MAX_STEM_SNAP_VALUES = 12;
 const MAX_TYPE1_HEADER = 128 * 1024;
+const MAX_TYPE1_EEXEC = 4 * 1024 * 1024;
+const MAX_TYPE1_TRAILER = 4096;
+const MAX_TYPE1_ENTRIES = 65_535;
+
+const PRIVATE_LITERALS = new Set([
+  "/BlueFuzz",
+  "/BlueScale",
+  "/BlueShift",
+  "/BlueValues",
+  "/ExpansionFactor",
+  "/FamilyBlues",
+  "/FamilyOtherBlues",
+  "/ForceBold",
+  "/ForceBoldThreshold",
+  "/LanguageGroup",
+  "/MinFeature",
+  "/OtherBlues",
+  "/RndStemUp",
+  "/StdHW",
+  "/StdVW",
+  "/StemSnapH",
+  "/StemSnapV",
+  "/UniqueID",
+  "/password",
+]);
+
+const PRIVATE_OPERATORS = new Map([
+  ["/RD", ["string", "currentfile", "exch", "readstring", "pop"]],
+  ["/-|", ["string", "currentfile", "exch", "readstring", "pop"]],
+  ["/ND", ["noaccess", "def"]],
+  ["/|-", ["noaccess", "def"]],
+  ["/NP", ["noaccess", "put"]],
+  ["/|", ["noaccess", "put"]],
+]);
+
+function type1Lexer(text) {
+  let pos = 0;
+  const lexer =
+    /[\0\t\n\f\r ]+|%[^\r\n]*|[[\]{}]|[^\0\t\n\f\r ()%[\]{}<>/]+|\/[^\0\t\n\f\r ()%[\]{}<>/]+/gy;
+
+  function read() {
+    while (pos < text.length) {
+      if (text[pos] === "(") {
+        let depth = 1;
+        do {
+          if (++pos >= text.length) {
+            return undefined;
+          }
+          if (text[pos] === "\\") {
+            pos++;
+          } else if (text[pos] === "(") {
+            depth++;
+          } else if (text[pos] === ")") {
+            depth--;
+          }
+        } while (depth);
+        pos++;
+        return "(string)";
+      }
+      lexer.lastIndex = pos;
+      const token = lexer.exec(text)?.[0];
+      if (!token) {
+        return undefined;
+      }
+      pos = lexer.lastIndex;
+      if (!PS_SPACE.test(token[0]) && token[0] !== "%") {
+        return token;
+      }
+    }
+    return null;
+  }
+
+  return {
+    read,
+    peek() {
+      const start = pos;
+      const token = read();
+      pos = start;
+      return token;
+    },
+    take(...expected) {
+      const start = pos;
+      if (expected.every(value => read() === value)) {
+        return true;
+      }
+      pos = start;
+      return false;
+    },
+    skipCharString(length) {
+      // Exactly one blank delimits the RD operator from its binary payload.
+      if (text[pos] !== " " || pos + 1 + length > text.length) {
+        return false;
+      }
+      pos += 1 + length;
+      return true;
+    },
+  };
+}
 
 function tokenizeType1Header(header) {
   const tokens = [];
-  const lexer =
-    /[\0\t\n\f\r ]+|%[^\r\n]*|[[\]{}]|[^\0\t\n\f\r ()%[\]{}<>/]+|\/[^\0\t\n\f\r ()%[\]{}<>/]+/gy;
-  while (lexer.lastIndex < header.length) {
-    let start = lexer.lastIndex;
-    if (header[start] === "(") {
-      let depth = 1;
-      while (++start < header.length && depth) {
-        if (header[start] === "\\") {
-          start++;
-        } else if (header[start] === "(") {
-          depth++;
-        } else if (header[start] === ")") {
-          depth--;
-        }
-      }
-      if (depth) {
-        return null;
-      }
-      tokens.push("(string)");
-      lexer.lastIndex = start;
-      continue;
-    }
-    const token = lexer.exec(header)?.[0];
-    if (!token) {
+  const lexer = type1Lexer(header);
+  for (let token; (token = lexer.read()) !== null;) {
+    if (token === undefined) {
       return null;
     }
-    if (!PS_SPACE.test(token[0]) && token[0] !== "%") {
-      tokens.push(token);
-    }
+    tokens.push(token);
   }
   return tokens;
 }
 
 // Match the Type 1 encoding declarations inside the original Length1 bytes.
 // The encrypted glyph programs are outside this encoding inspection.
-function readType1Encoding(bytes, length1) {
+function readType1Encoding(bytes, length1, requireFontName = false) {
   if (
     !Number.isInteger(length1) ||
     length1 <= 0 ||
@@ -103,6 +192,8 @@ function readType1Encoding(bytes, length1) {
   if (!tokens) {
     return null;
   }
+  const shadowsOperator = key =>
+    PS_ENCODING_WORDS.has(key) || (requireFontName && STEM_SNAP_WORDS.has(key));
   let at = 0;
   function take(...expected) {
     if (!expected.every((token, i) => tokens[at + i] === token)) {
@@ -134,11 +225,7 @@ function readType1Encoding(bytes, length1) {
     if (/^\d+$/.test(token) && take("dict", "dup", "begin")) {
       while (tokens[at]?.startsWith("/")) {
         const key = tokens[at++];
-        if (
-          PS_ENCODING_WORDS.has(key) ||
-          !literalValue(depth + 1) ||
-          !takeDef()
-        ) {
+        if (shadowsOperator(key) || !literalValue(depth + 1) || !takeDef()) {
           return false;
         }
       }
@@ -160,11 +247,12 @@ function readType1Encoding(bytes, length1) {
     return null;
   }
   let fontType = null;
+  let fontName = null;
   let names = null;
   const keys = new Set();
   while (tokens[at]?.startsWith("/")) {
     const key = tokens[at++];
-    if (keys.has(key) || PS_ENCODING_WORDS.has(key)) {
+    if (keys.has(key) || shadowsOperator(key)) {
       return null;
     }
     keys.add(key);
@@ -213,6 +301,8 @@ function readType1Encoding(bytes, length1) {
     } else {
       if (key === "/FontType") {
         fontType = tokens[at];
+      } else if (key === "/FontName") {
+        fontName = tokens[at];
       }
       if (!literalValue(0)) {
         return null;
@@ -223,11 +313,284 @@ function readType1Encoding(bytes, length1) {
     }
   }
   return fontType === "1" &&
+    (!requireFontName || /^\/[\x21-\x7e]{1,127}$/.test(fontName)) &&
     (take("currentdict") || duplicated) &&
     take("end", "currentfile", "eexec") &&
     at === tokens.length
     ? names
     : null;
+}
+
+function readType1Count(lexer) {
+  const token = lexer.read();
+  if (!/^\d{1,5}$/.test(token)) {
+    return -1;
+  }
+  const count = Number(token);
+  return count <= MAX_TYPE1_ENTRIES ? count : -1;
+}
+
+function takeType1Def(lexer) {
+  if (!lexer.take("readonly")) {
+    lexer.take("noaccess");
+  }
+  return lexer.take("def");
+}
+
+function readType1OtherSubrs(lexer) {
+  if (!lexer.take("[")) {
+    return false;
+  }
+  // The procedures are literal values. Advance over balanced procedure
+  // delimiters without interpreting their instructions.
+  while (lexer.take("{")) {
+    let depth = 1;
+    while (depth) {
+      const token = lexer.read();
+      if (!token || depth > 16) {
+        return false;
+      }
+      if (token === "{") {
+        depth++;
+      } else if (token === "}") {
+        depth--;
+      }
+    }
+    if (!lexer.take("executeonly")) {
+      lexer.take("bind");
+      lexer.take("executeonly");
+    }
+  }
+  return lexer.take("]") && takeType1Def(lexer);
+}
+
+function readType1NumericItems(lexer, close, limit) {
+  for (let count = 0; PS_NUMBER.test(lexer.peek()); count++) {
+    if (count === limit) {
+      return false;
+    }
+    lexer.read();
+  }
+  return lexer.take(close);
+}
+
+function takeStemSnapFallback(lexer) {
+  // URW's legacy hint fallback checks the interpreter's StemSnapLength and
+  // selects one of two literal numeric arrays. Recognize only that exact
+  // calculation in a StemSnap assignment, without running PostScript.
+  return (
+    lexer.take("systemdict", "/internaldict", "known", "{") &&
+    lexer.take("1183615869", "systemdict", "/internaldict", "get", "exec") &&
+    lexer.take("/StemSnapLength", "2", "copy", "known") &&
+    lexer.take("{", "get", "12", "lt", "}") &&
+    lexer.take("{", "pop", "pop", "true", "}", "ifelse", "}") &&
+    lexer.take("{", "true", "}", "ifelse", "{", "pop", "[") &&
+    readType1NumericItems(lexer, "]", MAX_STEM_SNAP_VALUES) &&
+    lexer.take("}", "if")
+  );
+}
+
+function readType1Literal(lexer, key) {
+  const first = lexer.read();
+  if (first === "[" || first === "{") {
+    const stemSnap = key === "/StemSnapH" || key === "/StemSnapV";
+    const close = first === "[" ? "]" : "}";
+    const limit = stemSnap ? MAX_STEM_SNAP_VALUES : MAX_TYPE1_ENTRIES;
+    return (
+      readType1NumericItems(lexer, close, limit) &&
+      (!stemSnap ||
+        lexer.peek() !== "systemdict" ||
+        (first === "[" && takeStemSnapFallback(lexer))) &&
+      takeType1Def(lexer)
+    );
+  }
+  return (
+    (PS_NUMBER.test(first) || first === "true" || first === "false") &&
+    takeType1Def(lexer)
+  );
+}
+
+function skipType1CharString(lexer, aliases, lenIV) {
+  const length = readType1Count(lexer);
+  const operator = lexer.read();
+  return (
+    length > lenIV &&
+    (operator === "RD" || operator === "-|") &&
+    aliases.has(`/${operator}`) &&
+    lexer.skipCharString(length)
+  );
+}
+
+function finishType1Entry(lexer, aliases, names, operator) {
+  const name = lexer.peek();
+  if (names.includes(name) && aliases.has(`/${name}`)) {
+    lexer.read();
+    return true;
+  }
+  return lexer.take("noaccess", operator) || lexer.take(operator);
+}
+
+function readType1Subrs(lexer, aliases, lenIV) {
+  const count = readType1Count(lexer);
+  if (count < 0 || !lexer.take("array")) {
+    return false;
+  }
+  const seen = new Set();
+  while (lexer.take("dup")) {
+    const index = readType1Count(lexer);
+    if (
+      index < 0 ||
+      index >= count ||
+      seen.has(index) ||
+      !skipType1CharString(lexer, aliases, lenIV) ||
+      !finishType1Entry(lexer, aliases, ["NP", "|"], "put")
+    ) {
+      return false;
+    }
+    seen.add(index);
+  }
+  // An allocated but unpopulated subroutine slot provides no glyph
+  // definition. Recording CharStrings does not require resolving Subrs calls.
+  return finishType1Entry(lexer, aliases, ["ND", "|-"], "def");
+}
+
+function readType1CharStrings(lexer, aliases, lenIV) {
+  const count = readType1Count(lexer);
+  if (count < 1 || !lexer.take("dict", "dup", "begin")) {
+    return null;
+  }
+  const glyphs = new Set();
+  while (!lexer.take("end")) {
+    const key = lexer.read();
+    const name = key?.slice(1);
+    if (
+      glyphs.size >= count ||
+      key?.[0] !== "/" ||
+      !GLYPH_NAME.test(name) ||
+      glyphs.has(name) ||
+      PRIVATE_OPERATORS.has(key) ||
+      PS_ENCODING_WORDS.has(key) ||
+      !skipType1CharString(lexer, aliases, lenIV) ||
+      !finishType1Entry(lexer, aliases, ["ND", "|-"], "def")
+    ) {
+      return null;
+    }
+    glyphs.add(name);
+  }
+  return glyphs;
+}
+
+function readType1Private(lexer) {
+  if (
+    !lexer.take("dup", "/Private") ||
+    readType1Count(lexer) < 1 ||
+    !lexer.take("dict", "dup", "begin")
+  ) {
+    return null;
+  }
+  const aliases = new Set();
+  const keys = new Set();
+  let lenIV = 4;
+  while (!lexer.take("2", "index", "/CharStrings")) {
+    const key = lexer.read();
+    if (!key?.startsWith("/") || keys.has(key)) {
+      return null;
+    }
+    keys.add(key);
+    const body = PRIVATE_OPERATORS.get(key);
+    if (body) {
+      if (!lexer.take("{", ...body, "}")) {
+        return null;
+      }
+      lexer.take("bind");
+      lexer.take("executeonly");
+      if (!lexer.take("def")) {
+        return null;
+      }
+      aliases.add(key);
+    } else if (key === "/lenIV") {
+      lenIV = readType1Count(lexer);
+      if (
+        lenIV < 0 ||
+        lenIV > 255 ||
+        keys.has("/Subrs") ||
+        !takeType1Def(lexer)
+      ) {
+        return null;
+      }
+    } else if (key === "/Subrs") {
+      if (!readType1Subrs(lexer, aliases, lenIV)) {
+        return null;
+      }
+    } else if (key === "/OtherSubrs") {
+      if (!readType1OtherSubrs(lexer)) {
+        return null;
+      }
+    } else if (!PRIVATE_LITERALS.has(key) || !readType1Literal(lexer, key)) {
+      return null;
+    }
+  }
+  const glyphs = readType1CharStrings(lexer, aliases, lenIV);
+  if (!glyphs?.has(".notdef") || !lexer.take("end")) {
+    return null;
+  }
+  lexer.take("readonly");
+  if (!lexer.take("put")) {
+    return null;
+  }
+  lexer.take("noaccess");
+  return lexer.take(
+    "put",
+    "dup",
+    "/FontName",
+    "get",
+    "exch",
+    "definefont",
+    "pop",
+    "mark",
+    "currentfile",
+    "closefile"
+  ) && lexer.read() === null
+    ? glyphs
+    : null;
+}
+
+// Verify the original PDF FontFile segments and collect the complete named
+// definitions. The CharString bytes are bounded and nonempty after lenIV.
+// The outline instructions and dependent subroutines are not executed.
+function readPdfAType1Glyphs(bytes, length1, length2, length3) {
+  if (
+    !Number.isInteger(length1) ||
+    !Number.isInteger(length2) ||
+    !Number.isInteger(length3) ||
+    length1 <= 0 ||
+    length2 <= 4 ||
+    length2 > MAX_TYPE1_EEXEC ||
+    length3 < 0 ||
+    length3 > MAX_TYPE1_TRAILER ||
+    length1 + length2 + length3 !== bytes.length ||
+    !readType1Encoding(bytes, length1, /* requireFontName = */ true)
+  ) {
+    return null;
+  }
+  if (length3) {
+    const trailer = bytesToString(bytes.subarray(length1 + length2));
+    const match =
+      /^([0\0\t\n\f\r ]*)[\0\t\n\f\r ]cleartomark[\0\t\n\f\r ]*$/.exec(trailer);
+    if (!match || match[1].replaceAll(/[\0\t\n\f\r ]/g, "").length !== 512) {
+      return null;
+    }
+  }
+  const encrypted = bytes.subarray(length1, length1 + length2);
+  // ISO 32000-1 permits the binary eexec segment in a PDF FontFile.
+  // Adobe's Type 1 format distinguishes it from ASCII hexadecimal by these
+  // first four ciphertext bytes, before the self-contained lexer runs.
+  const firstBytes = bytesToString(encrypted.subarray(0, 4));
+  if (PS_SPACE.test(firstBytes[0]) || /^[\da-f]{4}$/i.test(firstBytes)) {
+    return null;
+  }
+  const text = bytesToString(decryptType1Eexec(encrypted));
+  return readType1Private(type1Lexer(text));
 }
 
 function readCffIndex(bytes, view, offset) {
@@ -611,4 +974,4 @@ function readPdfAType1Encoding(bytes, format, length1) {
   }
 }
 
-export { readPdfAType1Encoding };
+export { readPdfAType1Encoding, readPdfAType1Glyphs };

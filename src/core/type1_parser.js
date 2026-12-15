@@ -395,6 +395,10 @@ function decrypt(data, key, discardNumber) {
   return decrypted;
 }
 
+function decryptType1Eexec(data) {
+  return decrypt(data, EEXEC_ENCRYPT_KEY, 4);
+}
+
 function decryptAscii(data, key, discardNumber) {
   const c1 = 52845,
     c2 = 22719;
@@ -457,7 +461,7 @@ class Type1Parser {
       );
       stream = new Stream(
         isBinary
-          ? decrypt(data, EEXEC_ENCRYPT_KEY, 4)
+          ? decryptType1Eexec(data)
           : decryptAscii(data, EEXEC_ENCRYPT_KEY, 4)
       );
     }
@@ -1061,4 +1065,4 @@ class Type1Parser {
   }
 }
 
-export { Type1Parser };
+export { decryptType1Eexec, Type1Parser };
