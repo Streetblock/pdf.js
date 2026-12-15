@@ -13,13 +13,14 @@
  * limitations under the License.
  */
 
+import { bytesToString, stringToBytes } from "../shared/util.js";
 import {
   ExpertCharset,
   ExpertSubsetCharset,
   ISOAdobeCharset,
 } from "./charsets.js";
 import { ExpertEncoding, StandardEncoding } from "./encodings.js";
-import { bytesToString } from "../shared/util.js";
+import { calculateSHA256 } from "./calculate_sha256.js";
 import { CFFStandardStrings } from "./cff_parser.js";
 import { decryptType1Eexec } from "./type1_parser.js";
 
@@ -58,11 +59,28 @@ const PRIVATE_HINT_WORDS = new Set([
   "/systemdict",
   "/true",
 ]);
+
+const STANDARD_FONT_KEYS = new Set([
+  "/Encoding",
+  "/FSType",
+  "/FontBBox",
+  "/FontInfo",
+  "/FontMatrix",
+  "/FontName",
+  "/FontType",
+  "/PaintType",
+  "/StrokeWidth",
+  "/UniqueID",
+  "/WMode",
+  "/XUID",
+]);
 const MAX_STEM_SNAP_VALUES = 12;
 const MAX_TYPE1_HEADER = 128 * 1024;
 const MAX_TYPE1_EEXEC = 4 * 1024 * 1024;
 const MAX_TYPE1_TRAILER = 4096;
 const MAX_TYPE1_ENTRIES = 65_535;
+// Lower slots include the fixed Flex, hint, Counter Control and MM roles.
+const FIRST_UNASSIGNED_OTHER_SUBR = 32;
 
 const PRIVATE_LITERALS = new Set([
   "/BlueFuzz",
@@ -94,6 +112,29 @@ const PRIVATE_OPERATORS = new Map([
   ["/NP", ["noaccess", "put"]],
   ["/|", ["noaccess", "put"]],
 ]);
+
+// A literal two-curve form of the Flex helpers. This has the fixed Flex
+// stack contract with no device-dependent line substitution. The glyph
+// verifier uses this evidence only when the Flex threshold is zero.
+const CURVE_ONLY_FLEX = [
+  [
+    "grestore 16 dict begin pop /fx exch def /fy exch def",
+    "/y6 exch def /x6 exch def /y5 exch def /x5 exch def",
+    "/y4 exch def /x4 exch def /y3 exch def /x3 exch def",
+    "/y2 exch def /x2 exch def /y1 exch def /x1 exch def pop pop",
+    "x1 y1 x2 y2 x3 y3 curveto x4 y4 x5 y5 x6 y6 curveto fy fx end }",
+  ].join(" "),
+  "currentpoint gsave newpath moveto }",
+  "currentpoint grestore currentpoint gsave newpath moveto }",
+].map(procedure => procedure.split(" "));
+
+// Adobe Type 1 Font Format, Appendix 3, version 1.1 Flex/Hint declaration.
+// SHA-256 covers the complete token stream after the opening array delimiter,
+// up to and including `def`, with comments removed and a single space
+// between tokens. No PostScript source or procedures are installed.
+const ADOBE_FLEX_TOKEN_COUNT = 1044;
+const ADOBE_FLEX_SHA256 =
+  "938ae739d10f28734ab70f8128ec5488d97893fb9e44b2b89fbf89db1ae58fc6";
 
 function type1Lexer(text, bytes = null) {
   let pos = 0;
@@ -173,9 +214,20 @@ function tokenizeType1Header(header) {
   return tokens;
 }
 
-// Match the Type 1 encoding declarations inside the original Length1 bytes.
-// The encrypted glyph programs are outside this encoding inspection.
-function readType1Encoding(bytes, length1, requireFontName = false) {
+function readType1FontVector(tokens, start, end, size) {
+  if (end - start !== size + 2 || !["[", "{"].includes(tokens[start])) {
+    return null;
+  }
+  const values = tokens.slice(start + 1, end - 1);
+  if (!values.every(token => PS_NUMBER.test(token))) {
+    return null;
+  }
+  const vector = values.map(Number);
+  return vector.every(Number.isFinite) ? vector : null;
+}
+
+// Match the literal Type 1 declarations inside the original Length1 bytes.
+function readType1Header(bytes, length1, requireFontName = false) {
   if (
     !Number.isInteger(length1) ||
     length1 <= 0 ||
@@ -253,6 +305,9 @@ function readType1Encoding(bytes, length1, requireFontName = false) {
   let fontType = null;
   let fontName = null;
   let names = null;
+  let fontBBox = null;
+  let fontMatrix = null;
+  let paintType = null;
   const keys = new Set();
   while (tokens[at]?.startsWith("/")) {
     const key = tokens[at++];
@@ -303,6 +358,7 @@ function readType1Encoding(bytes, length1, requireFontName = false) {
         return null;
       }
     } else {
+      const start = at;
       if (key === "/FontType") {
         fontType = tokens[at];
       } else if (key === "/FontName") {
@@ -310,6 +366,18 @@ function readType1Encoding(bytes, length1, requireFontName = false) {
       }
       if (!literalValue(0)) {
         return null;
+      }
+      if (key === "/FontBBox") {
+        const bbox = readType1FontVector(tokens, start, at, 4);
+        if (bbox && bbox[0] <= bbox[2] && bbox[1] <= bbox[3]) {
+          fontBBox = bbox;
+        }
+      } else if (key === "/FontMatrix") {
+        fontMatrix = readType1FontVector(tokens, start, at, 6);
+      } else if (key === "/PaintType" && at === start + 1) {
+        if (tokens[start] === "0" || tokens[start] === "2") {
+          paintType = Number(tokens[start]);
+        }
       }
     }
     if (!takeDef()) {
@@ -320,8 +388,18 @@ function readType1Encoding(bytes, length1, requireFontName = false) {
     (!requireFontName || /^\/[\x21-\x7e]{1,127}$/.test(fontName)) &&
     (take("currentdict") || duplicated) &&
     take("end", "currentfile", "eexec") &&
-    at === tokens.length
-    ? names
+    at === tokens.length &&
+    names
+    ? {
+        encoding: names,
+        fontBBox,
+        fontMatrix,
+        paintType,
+        // Complex known OtherSubrs rely on PostScript's standard operator
+        // names. An extra font dictionary key leaves that evidence open
+        // without discarding the original literal glyph and subroutine data.
+        standardOperators: [...keys].every(key => STANDARD_FONT_KEYS.has(key)),
+      }
     : null;
 }
 
@@ -345,9 +423,16 @@ function readType1OtherSubrs(lexer) {
   if (!lexer.take("[")) {
     return null;
   }
+  if (lexer.peek() === "systemdict") {
+    return readAdobeFlexOtherSubrs(lexer);
+  }
   let count = 0;
   let firstThreeEmpty = true;
   let hintReplacement = false;
+  let curveOnlyFlex = true;
+  let counterBufferEmpty = false;
+  let counterControl = false;
+  const identity = new Set();
   // The procedures are literal values. Advance over balanced procedure
   // delimiters without interpreting their instructions.
   while (lexer.take("{")) {
@@ -358,20 +443,95 @@ function readType1OtherSubrs(lexer) {
     if (count <= 3) {
       firstThreeEmpty &&= empty;
     }
+    const knownFlex =
+      !empty &&
+      count <= 3 &&
+      curveOnlyFlex &&
+      lexer.take(...CURVE_ONLY_FLEX[count - 1]);
+    if (count <= 3) {
+      curveOnlyFlex &&= knownFlex;
+    }
     const knownHint =
       !empty && count === 4 && firstThreeEmpty && takeUrwHintReplacement(lexer);
-    if (!empty && !knownHint && !skipType1LiteralProcedure(lexer)) {
+    if (count === 13) {
+      counterBufferEmpty = empty;
+    } else if (empty && count > FIRST_UNASSIGNED_OTHER_SUBR) {
+      identity.add(count - 1);
+    }
+    const knownCounter =
+      !empty && count === 14 && counterBufferEmpty && takeCounterControl(lexer);
+    if (
+      !empty &&
+      !knownFlex &&
+      !knownHint &&
+      !knownCounter &&
+      !skipType1LiteralProcedure(lexer)
+    ) {
       return null;
     }
     hintReplacement ||= knownHint;
+    counterControl ||= knownCounter;
     if (!lexer.take("executeonly")) {
       lexer.take("bind");
       lexer.take("executeonly");
     }
   }
   return lexer.take("]") && takeType1Def(lexer)
-    ? { count, hintReplacement }
+    ? {
+        count,
+        hintReplacement,
+        counterControl,
+        identity,
+        flex: count >= 3 && curveOnlyFlex ? "curve-only" : null,
+      }
     : null;
+}
+
+function readAdobeFlexOtherSubrs(lexer) {
+  const tokens = [];
+  for (let i = 0; i < ADOBE_FLEX_TOKEN_COUNT; i++) {
+    const token = lexer.read();
+    if (!token || token.length > 64) {
+      return null;
+    }
+    tokens.push(token);
+  }
+  const bytes = stringToBytes(tokens.join(" "));
+  const digest = Array.from(calculateSHA256(bytes, 0, bytes.length), byte =>
+    byte.toString(16).padStart(2, "0")
+  ).join("");
+  return digest === ADOBE_FLEX_SHA256
+    ? {
+        count: 4,
+        hintReplacement: true,
+        counterControl: false,
+        identity: new Set(),
+        flex: "standard",
+      }
+    : null;
+}
+
+function takeCounterControl(lexer) {
+  // Match Adobe Technical Specification 5015 §2.2, OtherSubr 13. Only
+  // the CharString verifier establishes the associated stack protocol.
+  return lexer.take(
+    "2",
+    "{",
+    "cvi",
+    "{",
+    "pop",
+    "0",
+    "lt",
+    "{",
+    "exit",
+    "}",
+    "if",
+    "}",
+    "loop",
+    "}",
+    "repeat",
+    "}"
+  );
 }
 
 function skipType1LiteralProcedure(lexer) {
@@ -553,7 +713,7 @@ function readType1CharStrings(lexer, aliases, lenIV) {
   return glyphs;
 }
 
-function readType1Private(lexer) {
+function readType1Private(lexer, standardOperators) {
   if (
     !lexer.take("dup", "/Private") ||
     readType1Count(lexer) < 1 ||
@@ -564,6 +724,9 @@ function readType1Private(lexer) {
   const aliases = new Set();
   const keys = new Set();
   let lenIV = 4;
+  let blueShift = 7;
+  let languageGroup = null;
+  let rndStemUp = null;
   let subrs = null;
   let otherSubrs = null;
   while (!lexer.take("2", "index", "/CharStrings")) {
@@ -603,8 +766,19 @@ function readType1Private(lexer) {
       if (!otherSubrs) {
         return null;
       }
-    } else if (!PRIVATE_LITERALS.has(key) || !readType1Literal(lexer, key)) {
-      return null;
+    } else {
+      const value = lexer.peek();
+      if (!PRIVATE_LITERALS.has(key) || !readType1Literal(lexer, key)) {
+        return null;
+      }
+      if (key === "/BlueShift") {
+        const number = /^\+?\d+$/.test(value) ? Number(value) : NaN;
+        blueShift = Number.isSafeInteger(number) ? number : null;
+      } else if (key === "/LanguageGroup") {
+        languageGroup = value;
+      } else if (key === "/RndStemUp") {
+        rndStemUp = value;
+      }
     }
   }
   const glyphs = readType1CharStrings(lexer, aliases, lenIV);
@@ -632,8 +806,17 @@ function readType1Private(lexer) {
         glyphs,
         subrs: subrs ?? new Map(),
         lenIV,
+        blueShift,
         otherSubrsCount: otherSubrs?.count ?? null,
-        otherSubrsHintReplacement: otherSubrs?.hintReplacement ?? false,
+        otherSubrsHintReplacement:
+          standardOperators && (otherSubrs?.hintReplacement ?? false),
+        otherSubrsFlex: standardOperators ? (otherSubrs?.flex ?? null) : null,
+        otherSubrsCounterControl:
+          standardOperators &&
+          !!otherSubrs?.counterControl &&
+          languageGroup === "1" &&
+          rndStemUp === "false",
+        otherSubrsIdentity: otherSubrs?.identity ?? new Set(),
       }
     : null;
 }
@@ -651,9 +834,12 @@ function readPdfAType1Program(bytes, length1, length2, length3) {
     length2 > MAX_TYPE1_EEXEC ||
     length3 < 0 ||
     length3 > MAX_TYPE1_TRAILER ||
-    length1 + length2 + length3 !== bytes.length ||
-    !readType1Encoding(bytes, length1, /* requireFontName = */ true)
+    length1 + length2 + length3 !== bytes.length
   ) {
+    return null;
+  }
+  const header = readType1Header(bytes, length1, /* requireFontName = */ true);
+  if (!header) {
     return null;
   }
   if (length3) {
@@ -673,7 +859,12 @@ function readPdfAType1Program(bytes, length1, length2, length3) {
     return null;
   }
   const decoded = decryptType1Eexec(encrypted);
-  return readType1Private(type1Lexer(bytesToString(decoded), decoded));
+  const { standardOperators, ...metadata } = header;
+  const program = readType1Private(
+    type1Lexer(bytesToString(decoded), decoded),
+    standardOperators
+  );
+  return program && { ...metadata, ...program };
 }
 
 function readPdfAType1Glyphs(bytes, length1, length2, length3) {
@@ -1043,7 +1234,7 @@ function openTypeCff(bytes) {
 function readPdfAType1Encoding(bytes, format, length1) {
   try {
     if (format === "Type1") {
-      return readType1Encoding(bytes, length1);
+      return readType1Header(bytes, length1)?.encoding ?? null;
     }
     if (format === "Type1C") {
       return readType1CEncoding(bytes);

@@ -49,6 +49,7 @@ import { FlateStream } from "./flate_stream.js";
 import { FontFlags } from "./fonts_utils.js";
 import { getEncoding } from "./encodings.js";
 import { inspectPdfAType1CharString } from "./pdfa_type1_charstring_inspection.js";
+import { inspectPdfAType1Seac } from "./pdfa_type1_seac_inspection.js";
 import { isAdobeGlyphName } from "./glyphlist.js";
 import { MissingDataException } from "./core_utils.js";
 import { readFlate } from "./pdfa_xref_inspection.js";
@@ -1029,6 +1030,16 @@ class PdfAFontInspection {
     const program = readPdfAType1Program(bytes, length1, length2, length3);
     const decodedSubrs = new Map();
     const outlineByName = new Map();
+    const components = new Map();
+    const options = {
+      otherSubrsCount: program?.otherSubrsCount,
+      otherSubrsHintReplacement: program?.otherSubrsHintReplacement,
+      otherSubrsFlex: program?.otherSubrsFlex,
+      otherSubrsCounterControl: program?.otherSubrsCounterControl,
+      otherSubrsIdentity: program?.otherSubrsIdentity,
+      blueShift: program?.blueShift,
+      budget: this.type1Budget,
+    };
     const getSubr = index => {
       const encrypted = program.subrs.get(index);
       if (!encrypted) {
@@ -1041,6 +1052,25 @@ class PdfAFontInspection {
         );
       }
       return decodedSubrs.get(index);
+    };
+    const inspectComponent = name => {
+      if (!components.has(name)) {
+        let outline;
+        const status = inspectPdfAType1CharString(
+          decryptType1CharString(program.glyphs.get(name), program.lenIV),
+          getSubr,
+          {
+            ...options,
+            // Both components must end with their own endchar commands.
+            inspectSeac: () => ({ status: "fail" }),
+            onOutline: componentOutline => {
+              outline = componentOutline;
+            },
+          }
+        );
+        components.set(name, { status, ...outline });
+      }
+      return components.get(name);
     };
     return (code, inspectOutline) => {
       const name = names[code] || nativeNames?.[code];
@@ -1057,9 +1087,9 @@ class PdfAFontInspection {
             decryptType1CharString(glyph, program.lenIV),
             getSubr,
             {
-              otherSubrsCount: program.otherSubrsCount,
-              otherSubrsHintReplacement: program.otherSubrsHintReplacement,
-              budget: this.type1Budget,
+              ...options,
+              inspectSeac: args =>
+                inspectPdfAType1Seac(args, program, inspectComponent),
             }
           );
           outlineByName.set(name, result);

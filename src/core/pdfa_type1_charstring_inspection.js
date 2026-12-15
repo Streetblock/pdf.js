@@ -13,6 +13,10 @@
  * limitations under the License.
  */
 
+import {
+  checkType1CounterControl,
+  MAX_TYPE1_COUNTER_ARGS,
+} from "./pdfa_type1_counter_inspection.js";
 import { StandardEncoding } from "./encodings.js";
 
 // Adobe Type 1 Font Format, sections 3.3, 6.1–6.4 and 8.1.
@@ -21,6 +25,7 @@ const MAX_SUBR_DEPTH = 10;
 const MAX_OPERAND = 32000;
 const MAX_COORDINATE = 2000;
 const MAX_STEPS = 16384;
+const FLEX_POINTS = 7;
 const ESCAPE = 12 << 8;
 const DOTSECTION = ESCAPE + 0;
 const VSTEM3 = ESCAPE + 1;
@@ -29,6 +34,15 @@ const SEAC = ESCAPE + 6;
 const SBW = ESCAPE + 7;
 const DIV = ESCAPE + 12;
 const CALLOTHERSUBR = ESCAPE + 16;
+const POP = ESCAPE + 17;
+const SETCURRENTPOINT = ESCAPE + 33;
+
+const FLEX_SUBRS = [
+  [142, 139, 12, 16, 12, 17, 12, 17, 12, 33, 11],
+  [139, 140, 12, 16, 11],
+  [139, 141, 12, 16, 11],
+  [11],
+];
 
 const ARITY = new Map([
   [1, 2], // hstem
@@ -93,7 +107,45 @@ function isHint(operator) {
   );
 }
 
-function checkPath(operator, args, point) {
+function isMove(operator) {
+  return operator === 4 || operator === 21 || operator === 22;
+}
+
+function extendBBox(box, { x, y }) {
+  if (!box) {
+    return [x, y, x, y];
+  }
+  box[0] = Math.min(box[0], x);
+  box[1] = Math.min(box[1], y);
+  box[2] = Math.max(box[2], x);
+  box[3] = Math.max(box[3], y);
+  return box;
+}
+
+function includePoint(bounds, point, endpoint = true) {
+  bounds.controlBBox = extendBBox(bounds.controlBBox, point);
+  if (endpoint) {
+    bounds.endpointBBox = extendBBox(bounds.endpointBBox, point);
+  }
+}
+
+function curve(point, bounds, dx1, dy1, dx2, dy2, dx3, dy3) {
+  if (!movePoint(point, dx1, dy1)) {
+    return false;
+  }
+  if (bounds) {
+    includePoint(bounds, point, false);
+  }
+  if (!movePoint(point, dx2, dy2)) {
+    return false;
+  }
+  if (bounds) {
+    includePoint(bounds, point, false);
+  }
+  return movePoint(point, dx3, dy3);
+}
+
+function checkPath(operator, args, point, bounds) {
   switch (operator) {
     case 4: // vmoveto
     case 7: // vlineto
@@ -105,27 +157,137 @@ function checkPath(operator, args, point) {
     case 21: // rmoveto
       return movePoint(point, args[0], args[1]);
     case 8: // rrcurveto
-      return (
-        movePoint(point, args[0], args[1]) &&
-        movePoint(point, args[2], args[3]) &&
-        movePoint(point, args[4], args[5])
-      );
+      return curve(point, bounds, ...args);
     case 30: // vhcurveto
-      return (
-        movePoint(point, 0, args[0]) &&
-        movePoint(point, args[1], args[2]) &&
-        movePoint(point, args[3], 0)
-      );
+      return curve(point, bounds, 0, args[0], args[1], args[2], args[3], 0);
     case 31: // hvcurveto
-      return (
-        movePoint(point, args[0], 0) &&
-        movePoint(point, args[1], args[2]) &&
-        movePoint(point, 0, args[3])
-      );
+      return curve(point, bounds, args[0], 0, args[1], args[2], 0, args[3]);
     case 9: // closepath keeps the previous current point in Type 1.
       return true;
   }
   return false;
+}
+
+function sameCoordinate(left, right) {
+  return Math.abs(left - right) <= 1e-8;
+}
+
+function withinFlexExtreme(baseline, extreme, control) {
+  if (sameCoordinate(baseline, extreme)) {
+    return sameCoordinate(control, extreme);
+  }
+  return Math.sign(extreme - baseline) * (control - extreme) <= 1e-8;
+}
+
+function flexHeight(start, points) {
+  const [reference, outerLeft, left, join, right, outerRight, end] = points;
+  // Adobe §8.3 constrains the curve pair to a horizontal or vertical axis,
+  // with the reference point directly opposite the join on that axis.
+  if (
+    sameCoordinate(start.y, end.y) &&
+    sameCoordinate(reference.y, start.y) &&
+    sameCoordinate(reference.x, join.x) &&
+    sameCoordinate(left.y, join.y) &&
+    sameCoordinate(right.y, join.y) &&
+    withinFlexExtreme(start.y, join.y, outerLeft.y) &&
+    withinFlexExtreme(start.y, join.y, outerRight.y)
+  ) {
+    return Math.abs(join.y - start.y);
+  }
+  if (
+    sameCoordinate(start.x, end.x) &&
+    sameCoordinate(reference.x, start.x) &&
+    sameCoordinate(reference.y, join.y) &&
+    sameCoordinate(left.x, join.x) &&
+    sameCoordinate(right.x, join.x) &&
+    withinFlexExtreme(start.x, join.x, outerLeft.x) &&
+    withinFlexExtreme(start.x, join.x, outerRight.x)
+  ) {
+    return Math.abs(join.x - start.x);
+  }
+  return Infinity;
+}
+
+function verifiedFlexSubrs(getSubr) {
+  return FLEX_SUBRS.every((expected, index) => {
+    const body = getSubr(index);
+    return (
+      body?.length === expected.length &&
+      expected.every((value, offset) => body[offset] === value)
+    );
+  });
+}
+
+function callFlex(
+  flex,
+  index,
+  count,
+  stack,
+  point,
+  hasPathPoint,
+  bounds,
+  mode,
+  blueShift
+) {
+  const expected = index === 0 ? 3 : 0;
+  if (count !== expected || stack.length !== count) {
+    return "fail";
+  }
+  if (index === 1) {
+    if (!hasPathPoint || flex.start) {
+      return "fail";
+    }
+    flex.start = { ...point };
+    return null;
+  }
+  if (!flex.start) {
+    return "fail";
+  }
+  if (index === 2) {
+    if (!flex.awaitingCapture || flex.points.length >= FLEX_POINTS) {
+      return "fail";
+    }
+    flex.points.push({ ...point });
+    flex.awaitingCapture = false;
+    return null;
+  }
+  const [threshold, x, y] = stack;
+  if (
+    flex.points.length !== FLEX_POINTS ||
+    flex.awaitingCapture ||
+    !sameCoordinate(point.x, x) ||
+    !sameCoordinate(point.y, y) ||
+    Math.abs(threshold) > MAX_OPERAND
+  ) {
+    return "fail";
+  }
+  const height = flexHeight(flex.start, flex.points);
+  if (height > 20) {
+    return "fail";
+  }
+  if (
+    !Number.isFinite(blueShift) ||
+    (mode === "curve-only" && threshold !== 0)
+  ) {
+    return "unknown";
+  }
+  if (blueShift <= height) {
+    return "fail";
+  }
+  if (bounds) {
+    // Both Adobe Flex curves and the possible straight-line replacement
+    // fit within the control hull. Their outer endpoints are guaranteed.
+    includePoint(bounds, flex.start);
+    for (let i = 1; i < FLEX_POINTS - 1; i++) {
+      includePoint(bounds, flex.points[i], mode === "curve-only" && i === 3);
+    }
+    includePoint(bounds, point);
+  }
+  stack.length = 0;
+  flex.start = null;
+  flex.points.length = 0;
+  flex.results = [y, x];
+  return null;
 }
 
 // Inspect the decoded original program. getSubr returns decoded bytes,
@@ -135,15 +297,36 @@ function checkPath(operator, args, point) {
 function inspectPdfAType1CharString(
   bytes,
   getSubr,
-  { otherSubrsCount, otherSubrsHintReplacement = false, budget } = {}
+  {
+    otherSubrsCount,
+    otherSubrsHintReplacement = false,
+    otherSubrsFlex = null,
+    otherSubrsCounterControl = false,
+    otherSubrsIdentity,
+    blueShift = 7,
+    inspectSeac,
+    onOutline,
+    budget,
+  } = {}
 ) {
   const frames = [{ bytes, offset: 0, index: null, hintsOnly: false }];
   const activeSubrs = new Set();
   const stack = [];
   const point = { x: 0, y: 0 };
-  let hasWidth = false;
+  const bounds = onOutline ? { controlBBox: null, endpointBBox: null } : null;
+  const flex = {
+    start: null,
+    points: [],
+    awaitingCapture: false,
+    results: null,
+  };
+  let flexSubrs;
+  let metrics = null;
   let hasPathPoint = false;
   let dotsection = false;
+  let counterAllowed = false;
+  let counterChunks = null;
+  let counterValues = 0;
 
   for (let steps = 0; steps < MAX_STEPS; steps++) {
     if (budget) {
@@ -160,7 +343,11 @@ function inspectPdfAType1CharString(
     const first = frame.bytes[frame.offset++];
     if (first >= 32) {
       const number = readNumber(frame, first);
-      if (!Number.isFinite(number) || stack.length === MAX_STACK) {
+      if (
+        flex.results ||
+        !Number.isFinite(number) ||
+        stack.length === MAX_STACK
+      ) {
         return "fail";
       }
       stack.push(number);
@@ -172,6 +359,24 @@ function inspectPdfAType1CharString(
         return "fail";
       }
       operator = ESCAPE + frame.bytes[frame.offset++];
+    }
+
+    if (flex.results) {
+      if (operator === POP && flex.results.length) {
+        stack.push(flex.results.pop());
+        continue;
+      }
+      if (
+        operator !== SETCURRENTPOINT ||
+        flex.results.length !== 0 ||
+        stack.length !== 2
+      ) {
+        return "fail";
+      }
+      [point.x, point.y] = stack;
+      stack.length = 0;
+      flex.results = null;
+      continue;
     }
 
     if (operator === DIV) {
@@ -225,13 +430,91 @@ function inspectPdfAType1CharString(
       if (hintReplacement) {
         const count = stack.pop();
         if (
-          !hasWidth ||
+          !metrics ||
           !Number.isInteger(count) ||
           count < 0 ||
           count > stack.length ||
           (Number.isInteger(otherSubrsCount) && index >= otherSubrsCount)
         ) {
           return "fail";
+        }
+        if (index < 3) {
+          if (!otherSubrsFlex) {
+            return "unknown";
+          }
+          if (counterChunks) {
+            return "fail";
+          }
+          counterAllowed = false;
+          flexSubrs ??= verifiedFlexSubrs(getSubr);
+          if (!flexSubrs) {
+            return "unknown";
+          }
+          const result = callFlex(
+            flex,
+            index,
+            count,
+            stack,
+            point,
+            hasPathPoint,
+            bounds,
+            otherSubrsFlex,
+            blueShift
+          );
+          if (result) {
+            return result;
+          }
+          continue;
+        }
+        if (flex.start) {
+          return "fail";
+        }
+        if (index === 12 || index === 13) {
+          if (!otherSubrsCounterControl) {
+            return "unknown";
+          }
+          if (
+            !counterAllowed ||
+            count !== stack.length ||
+            stack.some(value => Math.abs(value) > MAX_OPERAND)
+          ) {
+            return "fail";
+          }
+          counterValues += count;
+          if (counterValues > MAX_TYPE1_COUNTER_ARGS) {
+            return "unknown";
+          }
+          (counterChunks ??= []).push(stack.splice(0));
+          if (index === 13) {
+            const result = checkType1CounterControl(
+              counterChunks.reverse().flat()
+            );
+            if (result !== "pass") {
+              return result;
+            }
+            counterChunks = null;
+            counterAllowed = false;
+          }
+          continue;
+        }
+        if (counterChunks) {
+          return "fail";
+        }
+        counterAllowed = false;
+        if (index >= 32 && otherSubrsIdentity?.has(index)) {
+          // A verified literal empty procedure and the no-PS argument
+          // fallback have the same effect only when all arguments are
+          // immediately popped back, leaving no PostScript stack state.
+          for (let i = 0; i < count; i++) {
+            if (
+              frame.bytes[frame.offset] !== 12 ||
+              frame.bytes[frame.offset + 1] !== 17
+            ) {
+              return "unknown";
+            }
+            frame.offset += 2;
+          }
+          continue;
         }
         if (index !== 3 || !otherSubrsHintReplacement) {
           return "unknown";
@@ -287,15 +570,34 @@ function inspectPdfAType1CharString(
       return "fail";
     }
     if (operator === 13 || operator === SBW) {
+      const vertical = operator === SBW;
+      if (metrics || !movePoint(point, stack[0], vertical ? stack[1] : 0)) {
+        return "fail";
+      }
+      metrics = {
+        sbx: point.x,
+        sby: point.y,
+        wx: stack[vertical ? 2 : 1],
+        wy: vertical ? stack[3] : 0,
+      };
+      counterAllowed = true;
+      stack.length = 0;
+      continue;
+    }
+    if (!metrics || counterChunks) {
+      return "fail";
+    }
+    counterAllowed = false;
+    if (flex.start) {
       if (
-        hasWidth ||
-        !movePoint(point, stack[0], operator === SBW ? stack[1] : 0)
+        !isMove(operator) ||
+        flex.awaitingCapture ||
+        flex.points.length >= FLEX_POINTS ||
+        !checkPath(operator, stack, point, null)
       ) {
         return "fail";
       }
-      hasWidth = true;
-    } else if (!hasWidth) {
-      return "fail";
+      flex.awaitingCapture = true;
     } else if (operator === 14 || operator === SEAC) {
       if (
         dotsection ||
@@ -304,9 +606,12 @@ function inspectPdfAType1CharString(
         return "fail";
       }
       if (operator === 14) {
+        if (onOutline) {
+          onOutline({ metrics, ...bounds });
+        }
         return "pass";
       }
-      const [, , , base, accent] = stack;
+      const [asb, adx, ady, base, accent] = stack;
       if (
         !Number.isInteger(base) ||
         !StandardEncoding[base] ||
@@ -315,17 +620,39 @@ function inspectPdfAType1CharString(
       ) {
         return "fail";
       }
-      // Composition requires verifying the component glyphs and metrics.
-      return "unknown";
+      if (hasPathPoint || !inspectSeac) {
+        return "unknown";
+      }
+      const composition = inspectSeac({ asb, adx, ady, base, accent, metrics });
+      if (composition.status === "pass" && onOutline) {
+        onOutline({
+          metrics,
+          controlBBox: composition.controlBBox,
+          endpointBBox: composition.endpointBBox,
+        });
+      }
+      return composition.status;
     } else if (operator === DOTSECTION) {
       if (!hasPathPoint) {
         return "fail";
       }
       dotsection = !dotsection;
     } else if (!isHint(operator)) {
-      const isMove = operator === 4 || operator === 21 || operator === 22;
-      if ((!isMove && !hasPathPoint) || !checkPath(operator, stack, point)) {
+      const moving = isMove(operator);
+      if (!moving && !hasPathPoint) {
         return "fail";
+      }
+      // Move-only contours do not contribute ink. Closepath cannot enlarge
+      // the accumulated bounds because both of its endpoints are on the path.
+      const pathBounds = moving || operator === 9 ? null : bounds;
+      if (pathBounds) {
+        includePoint(pathBounds, point);
+      }
+      if (!checkPath(operator, stack, point, pathBounds)) {
+        return "fail";
+      }
+      if (pathBounds) {
+        includePoint(pathBounds, point);
       }
       hasPathPoint = true;
     }
