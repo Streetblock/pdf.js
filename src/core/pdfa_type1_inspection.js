@@ -45,7 +45,7 @@ const PS_ENCODING_WORDS = new Set([
   "/put",
   "/readonly",
 ]);
-const STEM_SNAP_WORDS = new Set([
+const PRIVATE_HINT_WORDS = new Set([
   "/copy",
   "/exec",
   "/get",
@@ -53,6 +53,7 @@ const STEM_SNAP_WORDS = new Set([
   "/ifelse",
   "/known",
   "/lt",
+  "/not",
   "/pop",
   "/systemdict",
   "/true",
@@ -94,7 +95,7 @@ const PRIVATE_OPERATORS = new Map([
   ["/|", ["noaccess", "put"]],
 ]);
 
-function type1Lexer(text) {
+function type1Lexer(text, bytes = null) {
   let pos = 0;
   const lexer =
     /[\0\t\n\f\r ]+|%[^\r\n]*|[[\]{}]|[^\0\t\n\f\r ()%[\]{}<>/]+|\/[^\0\t\n\f\r ()%[\]{}<>/]+/gy;
@@ -147,13 +148,15 @@ function type1Lexer(text) {
       pos = start;
       return false;
     },
-    skipCharString(length) {
+    readCharString(length) {
       // Exactly one blank delimits the RD operator from its binary payload.
-      if (text[pos] !== " " || pos + 1 + length > text.length) {
-        return false;
+      const start = pos + 1;
+      const end = start + length;
+      if (!bytes || text[pos] !== " " || end > bytes.length) {
+        return null;
       }
-      pos += 1 + length;
-      return true;
+      pos = end;
+      return bytes.subarray(start, end);
     },
   };
 }
@@ -193,7 +196,8 @@ function readType1Encoding(bytes, length1, requireFontName = false) {
     return null;
   }
   const shadowsOperator = key =>
-    PS_ENCODING_WORDS.has(key) || (requireFontName && STEM_SNAP_WORDS.has(key));
+    PS_ENCODING_WORDS.has(key) ||
+    (requireFontName && PRIVATE_HINT_WORDS.has(key));
   let at = 0;
   function take(...expected) {
     if (!expected.every((token, i) => tokens[at + i] === token)) {
@@ -339,29 +343,99 @@ function takeType1Def(lexer) {
 
 function readType1OtherSubrs(lexer) {
   if (!lexer.take("[")) {
-    return false;
+    return null;
   }
+  let count = 0;
+  let firstThreeEmpty = true;
+  let hintReplacement = false;
   // The procedures are literal values. Advance over balanced procedure
   // delimiters without interpreting their instructions.
   while (lexer.take("{")) {
-    let depth = 1;
-    while (depth) {
-      const token = lexer.read();
-      if (!token || depth > 16) {
-        return false;
-      }
-      if (token === "{") {
-        depth++;
-      } else if (token === "}") {
-        depth--;
-      }
+    if (++count > MAX_TYPE1_ENTRIES) {
+      return null;
     }
+    const empty = lexer.take("}");
+    if (count <= 3) {
+      firstThreeEmpty &&= empty;
+    }
+    const knownHint =
+      !empty && count === 4 && firstThreeEmpty && takeUrwHintReplacement(lexer);
+    if (!empty && !knownHint && !skipType1LiteralProcedure(lexer)) {
+      return null;
+    }
+    hintReplacement ||= knownHint;
     if (!lexer.take("executeonly")) {
       lexer.take("bind");
       lexer.take("executeonly");
     }
   }
-  return lexer.take("]") && takeType1Def(lexer);
+  return lexer.take("]") && takeType1Def(lexer)
+    ? { count, hintReplacement }
+    : null;
+}
+
+function skipType1LiteralProcedure(lexer) {
+  let depth = 1;
+  while (depth) {
+    const token = lexer.read();
+    if (!token || depth > 16) {
+      return false;
+    }
+    if (token === "{") {
+      depth++;
+    } else if (token === "}") {
+      depth--;
+    }
+  }
+  return true;
+}
+
+function takeUrwHintReplacement(lexer) {
+  // Match the fixed URW OtherSubr 3 hint procedure as data. The caller can
+  // model only its outline-independent hint effect, with no PostScript eval.
+  return lexer.take(
+    "systemdict",
+    "/internaldict",
+    "known",
+    "not",
+    "{",
+    "pop",
+    "3",
+    "}",
+    "{",
+    "1183615869",
+    "systemdict",
+    "/internaldict",
+    "get",
+    "exec",
+    "dup",
+    "/startlock",
+    "known",
+    "{",
+    "/startlock",
+    "get",
+    "exec",
+    "}",
+    "{",
+    "dup",
+    "/strtlck",
+    "known",
+    "{",
+    "/strtlck",
+    "get",
+    "exec",
+    "}",
+    "{",
+    "pop",
+    "3",
+    "}",
+    "ifelse",
+    "}",
+    "ifelse",
+    "}",
+    "ifelse",
+    "}"
+  );
 }
 
 function readType1NumericItems(lexer, close, limit) {
@@ -410,15 +484,14 @@ function readType1Literal(lexer, key) {
   );
 }
 
-function skipType1CharString(lexer, aliases, lenIV) {
+function readType1CharString(lexer, aliases, lenIV) {
   const length = readType1Count(lexer);
   const operator = lexer.read();
-  return (
-    length > lenIV &&
+  return length > lenIV &&
     (operator === "RD" || operator === "-|") &&
-    aliases.has(`/${operator}`) &&
-    lexer.skipCharString(length)
-  );
+    aliases.has(`/${operator}`)
+    ? lexer.readCharString(length)
+    : null;
 }
 
 function finishType1Entry(lexer, aliases, names, operator) {
@@ -433,25 +506,23 @@ function finishType1Entry(lexer, aliases, names, operator) {
 function readType1Subrs(lexer, aliases, lenIV) {
   const count = readType1Count(lexer);
   if (count < 0 || !lexer.take("array")) {
-    return false;
+    return null;
   }
-  const seen = new Set();
+  const subrs = new Map();
   while (lexer.take("dup")) {
     const index = readType1Count(lexer);
-    if (
-      index < 0 ||
-      index >= count ||
-      seen.has(index) ||
-      !skipType1CharString(lexer, aliases, lenIV) ||
-      !finishType1Entry(lexer, aliases, ["NP", "|"], "put")
-    ) {
-      return false;
+    if (index < 0 || index >= count || subrs.has(index)) {
+      return null;
     }
-    seen.add(index);
+    const bytes = readType1CharString(lexer, aliases, lenIV);
+    if (!bytes || !finishType1Entry(lexer, aliases, ["NP", "|"], "put")) {
+      return null;
+    }
+    subrs.set(index, bytes);
   }
   // An allocated but unpopulated subroutine slot provides no glyph
   // definition. Recording CharStrings does not require resolving Subrs calls.
-  return finishType1Entry(lexer, aliases, ["ND", "|-"], "def");
+  return finishType1Entry(lexer, aliases, ["ND", "|-"], "def") ? subrs : null;
 }
 
 function readType1CharStrings(lexer, aliases, lenIV) {
@@ -459,7 +530,7 @@ function readType1CharStrings(lexer, aliases, lenIV) {
   if (count < 1 || !lexer.take("dict", "dup", "begin")) {
     return null;
   }
-  const glyphs = new Set();
+  const glyphs = new Map();
   while (!lexer.take("end")) {
     const key = lexer.read();
     const name = key?.slice(1);
@@ -469,13 +540,15 @@ function readType1CharStrings(lexer, aliases, lenIV) {
       !GLYPH_NAME.test(name) ||
       glyphs.has(name) ||
       PRIVATE_OPERATORS.has(key) ||
-      PS_ENCODING_WORDS.has(key) ||
-      !skipType1CharString(lexer, aliases, lenIV) ||
-      !finishType1Entry(lexer, aliases, ["ND", "|-"], "def")
+      PS_ENCODING_WORDS.has(key)
     ) {
       return null;
     }
-    glyphs.add(name);
+    const bytes = readType1CharString(lexer, aliases, lenIV);
+    if (!bytes || !finishType1Entry(lexer, aliases, ["ND", "|-"], "def")) {
+      return null;
+    }
+    glyphs.set(name, bytes);
   }
   return glyphs;
 }
@@ -491,6 +564,8 @@ function readType1Private(lexer) {
   const aliases = new Set();
   const keys = new Set();
   let lenIV = 4;
+  let subrs = null;
+  let otherSubrs = null;
   while (!lexer.take("2", "index", "/CharStrings")) {
     const key = lexer.read();
     if (!key?.startsWith("/") || keys.has(key)) {
@@ -519,11 +594,13 @@ function readType1Private(lexer) {
         return null;
       }
     } else if (key === "/Subrs") {
-      if (!readType1Subrs(lexer, aliases, lenIV)) {
+      subrs = readType1Subrs(lexer, aliases, lenIV);
+      if (!subrs) {
         return null;
       }
     } else if (key === "/OtherSubrs") {
-      if (!readType1OtherSubrs(lexer)) {
+      otherSubrs = readType1OtherSubrs(lexer);
+      if (!otherSubrs) {
         return null;
       }
     } else if (!PRIVATE_LITERALS.has(key) || !readType1Literal(lexer, key)) {
@@ -551,14 +628,20 @@ function readType1Private(lexer) {
     "currentfile",
     "closefile"
   ) && lexer.read() === null
-    ? glyphs
+    ? {
+        glyphs,
+        subrs: subrs ?? new Map(),
+        lenIV,
+        otherSubrsCount: otherSubrs?.count ?? null,
+        otherSubrsHintReplacement: otherSubrs?.hintReplacement ?? false,
+      }
     : null;
 }
 
 // Verify the original PDF FontFile segments and collect the complete named
-// definitions. The CharString bytes are bounded and nonempty after lenIV.
-// The outline instructions and dependent subroutines are not executed.
-function readPdfAType1Glyphs(bytes, length1, length2, length3) {
+// definitions. The CharString values are views of the original inner
+// ciphertext, bounded and nonempty after lenIV.
+function readPdfAType1Program(bytes, length1, length2, length3) {
   if (
     !Number.isInteger(length1) ||
     !Number.isInteger(length2) ||
@@ -589,8 +672,13 @@ function readPdfAType1Glyphs(bytes, length1, length2, length3) {
   if (PS_SPACE.test(firstBytes[0]) || /^[\da-f]{4}$/i.test(firstBytes)) {
     return null;
   }
-  const text = bytesToString(decryptType1Eexec(encrypted));
-  return readType1Private(type1Lexer(text));
+  const decoded = decryptType1Eexec(encrypted);
+  return readType1Private(type1Lexer(bytesToString(decoded), decoded));
+}
+
+function readPdfAType1Glyphs(bytes, length1, length2, length3) {
+  const program = readPdfAType1Program(bytes, length1, length2, length3);
+  return program && new Set(program.glyphs.keys());
 }
 
 function readCffIndex(bytes, view, offset) {
@@ -974,4 +1062,4 @@ function readPdfAType1Encoding(bytes, format, length1) {
   }
 }
 
-export { readPdfAType1Encoding, readPdfAType1Glyphs };
+export { readPdfAType1Encoding, readPdfAType1Glyphs, readPdfAType1Program };

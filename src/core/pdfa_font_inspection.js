@@ -40,13 +40,15 @@ import {
 } from "./pdfa_truetype_inspection.js";
 import {
   readPdfAType1Encoding,
-  readPdfAType1Glyphs,
+  readPdfAType1Program,
 } from "./pdfa_type1_inspection.js";
 import { BaseStream } from "./base_stream.js";
+import { decryptType1CharString } from "./type1_parser.js";
 import { EvaluatorPreprocessor } from "./evaluator.js";
 import { FlateStream } from "./flate_stream.js";
 import { FontFlags } from "./fonts_utils.js";
 import { getEncoding } from "./encodings.js";
+import { inspectPdfAType1CharString } from "./pdfa_type1_charstring_inspection.js";
 import { isAdobeGlyphName } from "./glyphlist.js";
 import { MissingDataException } from "./core_utils.js";
 import { readFlate } from "./pdfa_xref_inspection.js";
@@ -66,6 +68,7 @@ const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
 const MAX_DEPTH = 32;
 const MAX_VISITS = 8192;
 const MAX_OPERATORS = 200_000;
+const MAX_TYPE1_OPERATIONS = 2_000_000;
 const MAX_GLYPHS = 500_000;
 const MAX_BYTES = 4 * 1024 * 1024;
 const TOTAL_BYTES = 16 * 1024 * 1024;
@@ -102,6 +105,7 @@ class PdfAFontInspection {
     this.encodingMaps = new Map();
     this.namedEncodingMaps = new Map();
     this.cidUnicodeTables = new Map();
+    this.type1Budget = { remaining: MAX_TYPE1_OPERATIONS };
     this.fonts = new Map();
     this.visits = 0;
     this.operators = 0;
@@ -1022,17 +1026,47 @@ class PdfAFontInspection {
     }
     const nativeNames = info.usesNativeType1 ? this.type1Names(source) : null;
     const { names } = info.encodingInfo;
-    const glyphs = readPdfAType1Glyphs(bytes, length1, length2, length3);
-    return code => {
+    const program = readPdfAType1Program(bytes, length1, length2, length3);
+    const decodedSubrs = new Map();
+    const outlineByName = new Map();
+    const getSubr = index => {
+      const encrypted = program.subrs.get(index);
+      if (!encrypted) {
+        return undefined;
+      }
+      if (!decodedSubrs.has(index)) {
+        decodedSubrs.set(
+          index,
+          decryptType1CharString(encrypted, program.lenIV)
+        );
+      }
+      return decodedSubrs.get(index);
+    };
+    return (code, inspectOutline) => {
       const name = names[code] || nativeNames?.[code];
       if (!name) {
         return null;
       }
       const notdef = name === ".notdef";
-      return {
-        present: glyphs ? !notdef && glyphs.has(name) : undefined,
-        notdef,
-      };
+      const glyph = program?.glyphs.get(name);
+      const present = program ? !notdef && glyph !== undefined : undefined;
+      let outline;
+      if (present && inspectOutline) {
+        if (!outlineByName.has(name)) {
+          const result = inspectPdfAType1CharString(
+            decryptType1CharString(glyph, program.lenIV),
+            getSubr,
+            {
+              otherSubrsCount: program.otherSubrsCount,
+              otherSubrsHintReplacement: program.otherSubrsHintReplacement,
+              budget: this.type1Budget,
+            }
+          );
+          outlineByName.set(name, result);
+        }
+        outline = outlineByName.get(name);
+      }
+      return { present, notdef, outline };
     };
   }
 
@@ -1408,7 +1442,7 @@ class PdfAFontInspection {
         if (info.inspectSimpleGlyphs && info.simpleGlyph === undefined) {
           info.simpleGlyph = await this.readSimpleGlyphs(info);
         }
-        const glyph = info.simpleGlyph?.(code);
+        const glyph = info.simpleGlyph?.(code, visible);
         const name = info.symbolic ? null : info.encodingInfo?.names[code];
         if (name === ".notdef" || glyph?.notdef) {
           this.note(
@@ -1440,6 +1474,18 @@ class PdfAFontInspection {
         }
         if (visible && type3) {
           await this.showType3(name, font, state, path, depth);
+        } else if (glyph?.outline) {
+          this.note(
+            GLYPH,
+            glyph.outline,
+            path,
+            {
+              pass: "The original Type 1 outline and its called subroutines have a verified execution path.",
+              fail: "The original Type 1 outline or a called subroutine is invalid.",
+              unknown:
+                "The original Type 1 outline and its called subroutines could not be verified.",
+            }[glyph.outline]
+          );
         } else if (visible && glyph?.present !== undefined) {
           this.note(
             GLYPH,

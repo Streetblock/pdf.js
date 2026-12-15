@@ -399,6 +399,10 @@ function decryptType1Eexec(data) {
   return decrypt(data, EEXEC_ENCRYPT_KEY, 4);
 }
 
+function decryptType1CharString(data, lenIV) {
+  return decrypt(data, CHAR_STRS_ENCRYPT_KEY, lenIV);
+}
+
 function decryptAscii(data, key, discardNumber) {
   const c1 = 52845,
     c2 = 22719;
@@ -549,7 +553,7 @@ class Type1Parser {
       // as plain text.
       return bytes;
     }
-    return decrypt(bytes, CHAR_STRS_ENCRYPT_KEY, lenIV);
+    return decryptType1CharString(bytes, lenIV);
   }
 
   /*
@@ -1065,4 +1069,4 @@ class Type1Parser {
   }
 }
 
-export { decryptType1Eexec, Type1Parser };
+export { decryptType1CharString, decryptType1Eexec, Type1Parser };
