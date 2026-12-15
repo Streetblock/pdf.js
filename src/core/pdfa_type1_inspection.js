@@ -21,10 +21,9 @@ import {
 } from "./charsets.js";
 import { ExpertEncoding, StandardEncoding } from "./encodings.js";
 import {
-  MAX_OTHER_SUBR_OPERATIONS,
+  MAX_OTHER_SUBR_TOKENS,
   OTHER_SUBR_STACK_WORDS,
-  parseType1StackToken,
-  type1OtherSubrIdentityMask,
+  type1OtherSubrStackReturns,
 } from "./pdfa_type1_othersubr_inspection.js";
 import { calculateSHA256 } from "./calculate_sha256.js";
 import { CFFStandardStrings } from "./cff_parser.js";
@@ -441,7 +440,7 @@ function readType1OtherSubrs(lexer, standardOperators) {
   let counterControl = false;
   let stackProbes = 0;
   const identity = new Set();
-  const stackIdentity = new Map();
+  const stackReturns = new Map();
   // The procedures are literal values. Advance over balanced procedure
   // delimiters without interpreting their instructions.
   while (lexer.take("{")) {
@@ -477,12 +476,12 @@ function readType1OtherSubrs(lexer, standardOperators) {
       if (proveStack) {
         stackProbes++;
       }
-      const mask = readType1LiteralProcedure(lexer, proveStack);
-      if (mask === null) {
+      const returns = readType1LiteralProcedure(lexer, proveStack);
+      if (returns === null) {
         return null;
       }
-      if (mask) {
-        stackIdentity.set(count - 1, mask);
+      if (returns) {
+        stackReturns.set(count - 1, returns);
       }
     }
     hintReplacement ||= knownHint;
@@ -498,7 +497,7 @@ function readType1OtherSubrs(lexer, standardOperators) {
         hintReplacement,
         counterControl,
         identity,
-        stackIdentity,
+        stackReturns,
         flex: count >= 3 && curveOnlyFlex ? "curve-only" : null,
       }
     : null;
@@ -553,7 +552,7 @@ function takeCounterControl(lexer) {
 
 function readType1LiteralProcedure(lexer, proveStack) {
   let depth = 1;
-  let operations = proveStack ? [] : null;
+  let tokens = proveStack ? [] : null;
   while (depth) {
     const token = lexer.read();
     if (!token || depth > 16) {
@@ -564,19 +563,15 @@ function readType1LiteralProcedure(lexer, proveStack) {
     } else if (token === "}") {
       depth--;
     }
-    if (depth && operations) {
-      const operation = parseType1StackToken(token);
-      if (
-        operation === undefined ||
-        operations.length === MAX_OTHER_SUBR_OPERATIONS
-      ) {
-        operations = null;
+    if (depth && tokens) {
+      if (tokens.length === MAX_OTHER_SUBR_TOKENS) {
+        tokens = null;
       } else {
-        operations.push(operation);
+        tokens.push(token);
       }
     }
   }
-  return operations ? type1OtherSubrIdentityMask(operations) : 0;
+  return tokens ? (type1OtherSubrStackReturns(tokens) ?? undefined) : undefined;
 }
 
 function takeUrwHintReplacement(lexer) {
@@ -849,8 +844,8 @@ function readType1Private(lexer, standardOperators) {
           languageGroup === "1" &&
           rndStemUp === "false",
         otherSubrsIdentity: otherSubrs?.identity ?? new Set(),
-        otherSubrsStackIdentity:
-          (stackWordsUnshadowed && otherSubrs?.stackIdentity) || new Map(),
+        otherSubrsStackReturns:
+          (stackWordsUnshadowed && otherSubrs?.stackReturns) || new Map(),
       }
     : null;
 }

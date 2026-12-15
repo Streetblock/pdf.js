@@ -40,6 +40,19 @@ const COMMAND_MAP = {
   hvcurveto: [31],
 };
 
+function countType1ResultPops(bytes, offset, argumentCount) {
+  let count = 0;
+  while (
+    count <= argumentCount &&
+    bytes[offset] === 12 &&
+    bytes[offset + 1] === 17
+  ) {
+    count++;
+    offset += 2;
+  }
+  return count;
+}
+
 /**
  * CharStrings are encoded following the CharString Encoding sequence
  * describe in Chapter 6 of the "Adobe Type1 Font Format" specification.
@@ -290,6 +303,20 @@ class Type1CharString {
               this.stack.push(flexArgs[15], flexArgs[16]);
             } else if (subrNumber === 1 && numArgs === 0) {
               this.flexing = true;
+            } else if (
+              subrNumber >= 32 &&
+              Number.isInteger(subrNumber) &&
+              Number.isInteger(numArgs) &&
+              numArgs >= 0 &&
+              numArgs <= this.stack.length
+            ) {
+              // The Type 1 fallback returns the first argument per immediate
+              // pop and discards any remaining arguments (Adobe chapter 8).
+              const returned = countType1ResultPops(encoded, i + 1, numArgs);
+              if (returned <= numArgs) {
+                this.stack.length -= numArgs - returned;
+                i += 2 * returned;
+              }
             }
             break;
           case (12 << 8) + 17: // pop
@@ -1069,4 +1096,9 @@ class Type1Parser {
   }
 }
 
-export { decryptType1CharString, decryptType1Eexec, Type1Parser };
+export {
+  countType1ResultPops,
+  decryptType1CharString,
+  decryptType1Eexec,
+  Type1Parser,
+};

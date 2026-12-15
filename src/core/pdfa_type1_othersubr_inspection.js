@@ -13,34 +13,123 @@
  * limitations under the License.
  */
 
-const MAX_OTHER_SUBR_OPERATIONS = 24;
+const MAX_OTHER_SUBR_TOKENS = 48;
 const MAX_ARGUMENTS = 22;
 const MAX_PROOF_STACK = 48;
+const MAX_PROOF_DEPTH = 4;
+const MAX_PROOF_WORK = 96;
+const MAX_UNKNOWN_BRANCHES = 8;
 const MAX_LITERAL_RESULT = 32767;
+const UNKNOWN_CONDITION = Symbol();
+const COMPARISON_WORDS = new Set(["eq", "ge", "gt", "le", "lt", "ne"]);
 const OTHER_SUBR_STACK_WORDS = new Set([
   "add",
   "copy",
   "dup",
   "exch",
+  "false",
+  "if",
+  "ifelse",
   "index",
   "mul",
   "neg",
   "pop",
   "roll",
   "sub",
+  "true",
+  ...COMPARISON_WORDS,
 ]);
 
 function parseType1StackToken(token) {
-  if (OTHER_SUBR_STACK_WORDS.has(token)) {
+  if (token === "true" || token === "false") {
+    return token === "true";
+  }
+  if (
+    OTHER_SUBR_STACK_WORDS.has(token) &&
+    token !== "if" &&
+    token !== "ifelse"
+  ) {
     return token;
   }
   return /^[+-]?\d{1,2}$/.test(token) ? Number(token) : undefined;
 }
 
+function parseProofBlock(tokens, cursor, depth) {
+  const operations = [];
+  while (cursor.at < tokens.length) {
+    const token = tokens[cursor.at++];
+    if (token === "}") {
+      return depth ? operations : null;
+    }
+    if (token !== "{") {
+      const operation = parseType1StackToken(token);
+      if (operation === undefined) {
+        return null;
+      }
+      operations.push(operation);
+      continue;
+    }
+    if (depth >= MAX_PROOF_DEPTH) {
+      return null;
+    }
+    const whenTrue = parseProofBlock(tokens, cursor, depth + 1);
+    if (!whenTrue) {
+      return null;
+    }
+    // Branches must be immediately supplied literal bodies. A procedure
+    // object placed on the operand stack is not part of this proof grammar.
+    const next = tokens[cursor.at++];
+    let whenFalse = [];
+    if (next === "{") {
+      whenFalse = parseProofBlock(tokens, cursor, depth + 1);
+      if (!whenFalse || tokens[cursor.at++] !== "ifelse") {
+        return null;
+      }
+    } else if (next !== "if") {
+      return null;
+    }
+    operations.push({ whenTrue, whenFalse });
+  }
+  return depth ? null : operations;
+}
+
+function isProofNumber(value) {
+  return (
+    typeof value === "number" ||
+    (typeof value === "symbol" && value !== UNKNOWN_CONDITION)
+  );
+}
+
+function compareNumbers(stack, operator) {
+  const right = stack.pop();
+  const left = stack.pop();
+  if (!isProofNumber(left) || !isProofNumber(right)) {
+    return false;
+  }
+  let order = 0;
+  if (left !== right) {
+    if (typeof left !== "number" || typeof right !== "number") {
+      stack.push(UNKNOWN_CONDITION);
+      return true;
+    }
+    order = Math.sign(left - right);
+  }
+  const test = {
+    eq: order === 0,
+    ge: order >= 0,
+    gt: order > 0,
+    le: order <= 0,
+    lt: order < 0,
+    ne: order !== 0,
+  };
+  stack.push(test[operator]);
+  return true;
+}
+
 function preserveNumericOperand(stack, operator) {
   const right = stack.pop();
   const left = stack.pop();
-  if (left === undefined || right === undefined) {
+  if (!isProofNumber(left) || !isProofNumber(right)) {
     return false;
   }
   const identity = operator === "mul" ? 1 : 0;
@@ -73,6 +162,9 @@ function preserveNumericOperand(stack, operator) {
 }
 
 function applyStackProofRule(stack, operator) {
+  if (COMPARISON_WORDS.has(operator)) {
+    return compareNumbers(stack, operator);
+  }
   switch (operator) {
     case "dup":
       if (!stack.length) {
@@ -145,11 +237,40 @@ function applyStackProofRule(stack, operator) {
   }
 }
 
-function preservesArguments(operations, input) {
-  const stack = input.slice();
+function matchingStacks(first, second) {
+  return (
+    first.length === second.length &&
+    first.every((value, i) => value === second[i])
+  );
+}
+
+function proveBranches({ whenTrue, whenFalse }, stack, budget) {
+  const condition = stack.pop();
+  if (typeof condition === "boolean") {
+    return proveStackEffects(condition ? whenTrue : whenFalse, stack, budget);
+  }
+  if (condition !== UNKNOWN_CONDITION || --budget.branches < 0) {
+    return false;
+  }
+  const alternate = stack.slice();
+  return (
+    proveStackEffects(whenTrue, stack, budget) &&
+    proveStackEffects(whenFalse, alternate, budget) &&
+    matchingStacks(stack, alternate)
+  );
+}
+
+function proveStackEffects(operations, stack, budget) {
   for (const operation of operations) {
-    if (typeof operation === "number") {
+    if (--budget.work < 0) {
+      return false;
+    }
+    if (typeof operation === "number" || typeof operation === "boolean") {
       stack.push(operation);
+    } else if (typeof operation === "object") {
+      if (!proveBranches(operation, stack, budget)) {
+        return false;
+      }
     } else if (!applyStackProofRule(stack, operation)) {
       return false;
     }
@@ -157,31 +278,45 @@ function preservesArguments(operations, input) {
       return false;
     }
   }
-  return (
-    stack.length === input.length &&
-    input.every((value, i) => value === stack[i])
-  );
+  return true;
 }
 
 // For unrecognized extensions, Adobe Type 1 §8 specifies a fallback that
-// returns the original arguments in order. Prove the same result and no
-// access to the caller's stack. This analysis uses only symbolic argument
-// slots and bounded literal integers. It never evaluates PostScript.
-function type1OtherSubrIdentityMask(operations) {
+// returns the original arguments in order, discarding unrequested ones.
+// Verify that the stack contains precisely the corresponding top argument
+// slots. No PostScript code runs, and uncertain branches must merge into
+// the same abstract state before the next operation is checked.
+function type1OtherSubrStackReturns(tokens) {
+  if (!tokens.length || tokens.length > MAX_OTHER_SUBR_TOKENS) {
+    return null;
+  }
+  const operations = parseProofBlock(tokens, { at: 0 }, 0);
+  if (!operations) {
+    return null;
+  }
   const input = [];
-  let mask = 0;
+  const returns = new Int8Array(MAX_ARGUMENTS + 1).fill(-1);
+  let proven = false;
   for (let count = 0; count <= MAX_ARGUMENTS; count++) {
-    if (preservesArguments(operations, input)) {
-      mask |= 1 << count;
+    const stack = input.slice();
+    if (
+      proveStackEffects(operations, stack, {
+        work: MAX_PROOF_WORK,
+        branches: MAX_UNKNOWN_BRANCHES,
+      }) &&
+      stack.length <= count &&
+      matchingStacks(stack, input.slice(count - stack.length))
+    ) {
+      returns[count] = stack.length;
+      proven = true;
     }
     input.push(Symbol());
   }
-  return mask;
+  return proven ? returns : null;
 }
 
 export {
-  MAX_OTHER_SUBR_OPERATIONS,
+  MAX_OTHER_SUBR_TOKENS,
   OTHER_SUBR_STACK_WORDS,
-  parseType1StackToken,
-  type1OtherSubrIdentityMask,
+  type1OtherSubrStackReturns,
 };

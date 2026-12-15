@@ -1038,7 +1038,7 @@ class PdfAFontInspection {
       otherSubrsFlex: program?.otherSubrsFlex,
       otherSubrsCounterControl: program?.otherSubrsCounterControl,
       otherSubrsIdentity: program?.otherSubrsIdentity,
-      otherSubrsStackIdentity: program?.otherSubrsStackIdentity,
+      otherSubrsStackReturns: program?.otherSubrsStackReturns,
       blueShift: program?.blueShift,
       budget: this.type1Budget,
     };

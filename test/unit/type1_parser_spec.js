@@ -358,6 +358,25 @@ describe("Type1Parser", function () {
     expect(props.fontMatrix).toEqual([0.001, 0, 0, 0.001, 0, 0]);
   });
 
+  it("uses the fallback argument prefix for an unrecognized OtherSubr", function () {
+    const subr = encryptCharString([199, 6, 11], 4); // 60 hlineto return
+    const glyph = encryptCharString(
+      [139, 248, 136, 13, 139, 140, 141, 171, 12, 16, 12, 17, 10, 14],
+      4
+    ); // 0 500 hsbw 0 1 2 32 callothersubr pop callsubr endchar
+    const stream = new StringStream(
+      `/Subrs 1 array\ndup 0 ${subr.length} RD ${bytesToString(subr)} NP\ndef\n` +
+        `/CharStrings 1 dict dup begin\n/A ${glyph.length} RD ${bytesToString(glyph)} ND\nend`
+    );
+    const parser = new Type1Parser(stream, false, SEAC_ANALYSIS_ENABLED);
+    const { charstrings } = parser.extractFontProgram({});
+
+    // Only Subr 0 exists. The glyph must retain its horizontal line.
+    expect(charstrings[0].charstring).toEqual([
+      28, 1, 244, 28, 0, 0, 22, 28, 0, 60, 6, 14,
+    ]);
+  });
+
   it("parses font header encoding", function () {
     const stream = new StringStream(
       "/Encoding 256 array\n" +

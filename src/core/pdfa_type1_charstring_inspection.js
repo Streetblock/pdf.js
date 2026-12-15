@@ -24,6 +24,7 @@ import {
   recordType1Quotient,
   recordType1Sum,
 } from "./pdfa_type1_geometry_inspection.js";
+import { countType1ResultPops } from "./type1_parser.js";
 import { StandardEncoding } from "./encodings.js";
 
 // Adobe Type 1 Font Format, sections 3.3, 6.1–6.4 and 8.1.
@@ -342,7 +343,7 @@ function inspectPdfAType1CharString(
     otherSubrsFlex = null,
     otherSubrsCounterControl = false,
     otherSubrsIdentity,
-    otherSubrsStackIdentity,
+    otherSubrsStackReturns,
     blueShift = 7,
     inspectSeac,
     onOutline,
@@ -476,6 +477,9 @@ function inspectPdfAType1CharString(
       if (!Number.isInteger(index) || index < 0 || index > MAX_OPERAND) {
         return "fail";
       }
+      if (getType1NumberBounds(numbers, index).some(value => value !== index)) {
+        return "unknown";
+      }
       const hintReplacement = operator === CALLOTHERSUBR;
       if (hintReplacement) {
         const count = stack.pop();
@@ -487,6 +491,11 @@ function inspectPdfAType1CharString(
           (Number.isInteger(otherSubrsCount) && index >= otherSubrsCount)
         ) {
           return "fail";
+        }
+        if (
+          getType1NumberBounds(numbers, count).some(value => value !== count)
+        ) {
+          return "unknown";
         }
         if (index < 3) {
           if (!otherSubrsFlex) {
@@ -551,30 +560,26 @@ function inspectPdfAType1CharString(
           return "fail";
         }
         counterAllowed = false;
-        if (
-          index >= 32 &&
-          (otherSubrsIdentity?.has(index) ||
-            ((otherSubrsStackIdentity?.get(index) ?? 0) & (1 << count)) !== 0)
-        ) {
-          // A proven stack identity agrees with the no-PostScript fallback
-          // when all arguments are immediately popped back.
-          if (
-            getType1NumberBounds(numbers, count).some(
-              value => value !== count
-            ) ||
-            getType1NumberBounds(numbers, index).some(value => value !== index)
-          ) {
+        const expectedReturns = otherSubrsIdentity?.has(index)
+          ? count
+          : (otherSubrsStackReturns?.get(index)?.[count] ?? -1);
+        if (index >= 32 && expectedReturns >= 0) {
+          // Adobe Type 1 chapter 8 requires consecutive pops here. The
+          // verified procedure must leave exactly the arguments the fallback
+          // would return, with no results left on the PostScript stack.
+          const returned = countType1ResultPops(
+            frame.bytes,
+            frame.offset,
+            count
+          );
+          if (returned > count) {
+            return "fail";
+          }
+          if (returned !== expectedReturns) {
             return "unknown";
           }
-          for (let i = 0; i < count; i++) {
-            if (
-              frame.bytes[frame.offset] !== 12 ||
-              frame.bytes[frame.offset + 1] !== 17
-            ) {
-              return "unknown";
-            }
-            frame.offset += 2;
-          }
+          stack.length -= count - returned;
+          frame.offset += 2 * returned;
           continue;
         }
         if (index !== 3 || !otherSubrsHintReplacement) {
@@ -601,6 +606,11 @@ function inspectPdfAType1CharString(
         index = stack.pop();
         if (!Number.isInteger(index) || index < 3 || index > MAX_OPERAND) {
           return "fail";
+        }
+        if (
+          getType1NumberBounds(numbers, index).some(value => value !== index)
+        ) {
+          return "unknown";
         }
         frame.offset += 3;
       }
