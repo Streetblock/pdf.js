@@ -32,6 +32,11 @@ import {
   readPdfAEncodingCMap,
   readPdfANamedEncodingCMap,
 } from "./pdfa_encoding_inspection.js";
+import {
+  readPdfATrueTypeUnicode,
+  sfntSignature,
+  trueTypeGlyphCount,
+} from "./pdfa_truetype_inspection.js";
 import { BaseStream } from "./base_stream.js";
 import { EvaluatorPreprocessor } from "./evaluator.js";
 import { FlateStream } from "./flate_stream.js";
@@ -40,6 +45,7 @@ import { getEncoding } from "./encodings.js";
 import { isAdobeGlyphName } from "./glyphlist.js";
 import { MissingDataException } from "./core_utils.js";
 import { readFlate } from "./pdfa_xref_inspection.js";
+import { readPdfAType1Encoding } from "./pdfa_type1_inspection.js";
 import { resolvePdfAObject } from "./pdfa_object_inspection.js";
 import { Stream } from "./stream.js";
 
@@ -76,72 +82,6 @@ function sameCidCollection(first, second) {
   return (
     first.registry === second?.registry && first.ordering === second?.ordering
   );
-}
-
-function sfntSignature(bytes) {
-  return (
-    (bytes[0] === 0 && bytes[1] === 1 && bytes[2] === 0 && bytes[3] === 0) ||
-    (bytes[0] === 0x74 &&
-      bytes[1] === 0x72 &&
-      bytes[2] === 0x75 &&
-      bytes[3] === 0x65)
-  );
-}
-
-// Check the original TrueType table directory and glyph index. Empty glyph
-// ranges are permitted (e.g. space). No renderer-repaired sfnt is consulted.
-function trueTypeGlyphCount(bytes) {
-  if (bytes.length < 12 || !sfntSignature(bytes)) {
-    return null;
-  }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const tableCount = view.getUint16(4);
-  if (!tableCount || tableCount > 256 || 12 + tableCount * 16 > bytes.length) {
-    return null;
-  }
-  const tables = new Map();
-  for (let i = 0; i < tableCount; i++) {
-    const offset = 12 + i * 16;
-    const tag = String.fromCharCode(...bytes.subarray(offset, offset + 4));
-    const start = view.getUint32(offset + 8);
-    const length = view.getUint32(offset + 12);
-    if (start + length > bytes.length || tables.has(tag)) {
-      return null;
-    }
-    tables.set(tag, { start, length });
-  }
-  const head = tables.get("head"),
-    maxp = tables.get("maxp"),
-    loca = tables.get("loca"),
-    glyf = tables.get("glyf");
-  if (!head || head.length < 54 || !maxp || maxp.length < 6 || !loca || !glyf) {
-    return null;
-  }
-  const count = view.getUint16(maxp.start + 4);
-  const format = view.getInt16(head.start + 50);
-  const size = format === 0 ? 2 : 4;
-  if (
-    !count ||
-    (format !== 0 && format !== 1) ||
-    loca.length < (count + 1) * size
-  ) {
-    return null;
-  }
-  let previous = 0;
-  for (let i = 0; i <= count; i++) {
-    const offset = loca.start + i * size;
-    const next =
-      format === 0 ? 2 * view.getUint16(offset) : view.getUint32(offset);
-    if (
-      next < previous ||
-      next > glyf.length ||
-      (next !== previous && next - previous < 10)
-    ) {
-      return null;
-    }
-    previous = next;
-  }
-  return count;
 }
 
 class PdfAFontInspection {
@@ -247,6 +187,16 @@ class PdfAFontInspection {
     }
     budget.decoded.set(stream, result);
     return result;
+  }
+
+  usesSupportedFilter(stream) {
+    let filter = this.field(stream.dict, "Filter");
+    if (Array.isArray(filter) && filter.length <= 1) {
+      filter = this.resolve(filter[0]);
+    }
+    return stream instanceof FlateStream
+      ? isName(filter, "FlateDecode") || isName(filter, "Fl")
+      : absent(filter);
   }
 
   fontResource(resources, group, name) {
@@ -576,11 +526,23 @@ class PdfAFontInspection {
       value instanceof Dict
         ? resolvePdfAObject(this.xref, value.getRaw("BaseEncoding"))
         : value;
-    const table = base instanceof Name ? getEncoding(base.name) : null;
+    const baseName = base instanceof Name ? base.name : null;
+    const table = baseName ? getEncoding(baseName) : null;
     const names = table?.slice() ?? [];
-    const predefined = base instanceof Name && UNICODE_ENCODINGS.has(base.name);
+    const predefined = UNICODE_ENCODINGS.has(baseName);
     const differencesByCode = new Set();
-    const result = { names, predefined, differencesByCode };
+    const dictionary = value instanceof Dict;
+    const nativeEncoding = absent(value);
+    const implicitBase = absent(base) && (dictionary || nativeEncoding);
+    const result = {
+      names,
+      predefined,
+      differencesByCode,
+      dictionary,
+      nativeEncoding,
+      implicitBase,
+      baseName,
+    };
     if (!(value instanceof Dict)) {
       return result;
     }
@@ -705,15 +667,9 @@ class PdfAFontInspection {
 
     // A renderer may substitute raw bytes for an unsupported filter. Only
     // inspect unfiltered or verified Flate data under the CMap byte budget.
-    let filter = resolvePdfAObject(this.xref, stream.dict.getRaw("Filter"));
-    if (Array.isArray(filter) && filter.length <= 1) {
-      filter = resolvePdfAObject(this.xref, filter[0]);
-    }
-    const supported =
-      stream instanceof FlateStream
-        ? isName(filter, "FlateDecode") || isName(filter, "Fl")
-        : absent(filter);
-    const bytes = supported && (await this.bytes(stream, this.unicodeStreams));
+    const bytes =
+      this.usesSupportedFilter(stream) &&
+      (await this.bytes(stream, this.unicodeStreams));
     const map = bytes && parse(bytes, parent?.map, parentName);
     const result = map ? { map, depth: parent ? parent.depth + 1 : 0 } : null;
     if (result && isEncoding) {
@@ -860,6 +816,17 @@ class PdfAFontInspection {
       Number.isInteger(flags) &&
       (flags & (FontFlags.Symbolic | FontFlags.Nonsymbolic)) ===
         FontFlags.Nonsymbolic;
+    const usesNativeType1 =
+      encodingInfo?.implicitBase &&
+      (isName(type, "Type1") || isName(type, "MMType1"));
+    const usesNativeTrueType =
+      nonSymbolic &&
+      encodingInfo &&
+      (encodingInfo.nativeEncoding ||
+        (encodingInfo.dictionary &&
+          (encodingInfo.implicitBase ||
+            encodingInfo.baseName === "MacRomanEncoding" ||
+            encodingInfo.baseName === "WinAnsiEncoding")));
     return {
       type,
       target,
@@ -872,6 +839,9 @@ class PdfAFontInspection {
       cidUnicode,
       cidUnicodeComplete,
       nonSymbolic,
+      usesNativeType1,
+      usesNativeTrueType,
+      nativeUnicode: undefined,
       program: null,
     };
   }
@@ -882,6 +852,7 @@ class PdfAFontInspection {
     }
     let status = "unknown";
     let glyphCount = null;
+    let nativeSource = null;
     if (!(info.target instanceof Dict)) {
       return (info.program = { status, glyphCount });
     }
@@ -948,6 +919,20 @@ class PdfAFontInspection {
               }
               if (programPresent) {
                 status = "pass";
+                if (
+                  (info.usesNativeType1 || info.usesNativeTrueType) &&
+                  this.usesSupportedFilter(stream)
+                ) {
+                  const format =
+                    key === "FontFile"
+                      ? "Type1"
+                      : this.field(stream.dict, "Subtype")?.name;
+                  nativeSource = {
+                    bytes,
+                    format,
+                    length1: this.field(stream.dict, "Length1"),
+                  };
+                }
               }
             }
           }
@@ -956,7 +941,44 @@ class PdfAFontInspection {
         }
       }
     }
-    return (info.program = { status, glyphCount });
+    return (info.program = { status, glyphCount, nativeSource });
+  }
+
+  async readNativeUnicode(info) {
+    const { nativeSource } = await this.embedded(info);
+    if (!nativeSource) {
+      return null;
+    }
+    const { bytes, format, length1 } = nativeSource;
+    const { encodingInfo } = info;
+    if (info.usesNativeTrueType) {
+      const readCode = readPdfATrueTypeUnicode(
+        bytes,
+        code => encodingInfo.names[code],
+        { nativeEncoding: encodingInfo.nativeEncoding }
+      );
+      return (
+        readCode &&
+        (code => {
+          const value = readCode(code);
+          if (value === null) {
+            return "unknown";
+          }
+          return value === undefined ? "fail" : "pass";
+        })
+      );
+    }
+    const names = readPdfAType1Encoding(bytes, format, length1);
+    if (!names) {
+      return null;
+    }
+    return code => {
+      const name = names[code];
+      if (name === undefined) {
+        return "unknown";
+      }
+      return isAdobeGlyphName(name) ? "pass" : "fail";
+    };
   }
 
   showCid(code, info, program, path) {
@@ -1005,7 +1027,7 @@ class PdfAFontInspection {
     }
   }
 
-  showUnicode(code, length, cid, info, path) {
+  showUnicode({ code, length, cid }, mapped, nativeStatus, info, path) {
     const {
       unicode,
       encodingInfo,
@@ -1014,7 +1036,6 @@ class PdfAFontInspection {
       cidUnicode,
       cidUnicodeComplete,
     } = info;
-    const mapped = unicode?.map?.lookup(code, length);
     if (mapped !== undefined) {
       this.note(
         UNICODE,
@@ -1056,21 +1077,26 @@ class PdfAFontInspection {
       declared &&
       (encodingInfo.predefined || glyphListApplies || nonSymbolic) &&
       isAdobeGlyphName(name);
-    const cidValue = cid !== undefined ? cidUnicode?.(cid) : undefined;
+    const sourceCid = info.identity ? code : cid;
+    const cidValue =
+      sourceCid !== undefined ? cidUnicode?.(sourceCid) : undefined;
     const missing =
       unicode.needsExplicitMap ||
       (cidUnicode && cidUnicodeComplete && cidValue === undefined) ||
+      nativeStatus === "fail" ||
       (declared &&
         (glyphListApplies || (encodingInfo.predefined && !nonSymbolic)));
-    if (fallback || cidValue) {
-      this.note(
-        UNICODE,
-        "pass",
-        path,
-        fallback
-          ? "The original font encoding maps the used code through a known glyph name."
-          : "The original character code maps to Unicode through its Adobe CID collection."
-      );
+    if (fallback || cidValue || nativeStatus === "pass") {
+      let detail =
+        "The original embedded font program establishes the Unicode mapping.";
+      if (fallback) {
+        detail =
+          "The original font encoding maps the used code through a known glyph name.";
+      } else if (cidValue) {
+        detail =
+          "The original character code maps to Unicode through its Adobe CID collection.";
+      }
+      this.note(UNICODE, "pass", path, detail);
       this.note(
         UNICODE_VALUE,
         "pass",
@@ -1090,10 +1116,12 @@ class PdfAFontInspection {
         path,
         "The forbidden Unicode value check has no destination for this source code."
       );
-    } else if (cidUnicode) {
+    } else if (cidUnicode || nativeStatus === "unknown") {
       this.unknown(
         path,
-        "The available Adobe CID table could not establish a Unicode value for this used source code.",
+        cidUnicode
+          ? "The available Adobe CID table could not establish a Unicode value for this used source code."
+          : "The original font program could not establish a unique Unicode value for this used source code.",
         [UNICODE]
       );
       this.note(
@@ -1280,7 +1308,28 @@ class PdfAFontInspection {
         }
         const { code, length, cid } = encoded;
         i += length;
-        this.showUnicode(code, length, info.identity ? code : cid, info, path);
+        const mapped = info.unicode?.map?.lookup(code, length);
+        const usesNative =
+          info.usesNativeTrueType ||
+          (info.usesNativeType1 &&
+            !info.encodingInfo.differencesByCode.has(code));
+        if (
+          mapped === undefined &&
+          usesNative &&
+          info.unicode &&
+          info.nativeUnicode === undefined
+        ) {
+          info.nativeUnicode = await this.readNativeUnicode(info);
+        }
+        this.showUnicode(
+          encoded,
+          mapped,
+          mapped === undefined && usesNative
+            ? info.nativeUnicode?.(code)
+            : undefined,
+          info,
+          path
+        );
         if (composite) {
           if (!info.cidSystemConflict && (info.identity || cid !== undefined)) {
             this.showCid(info.identity ? code : cid, info, program, path);
