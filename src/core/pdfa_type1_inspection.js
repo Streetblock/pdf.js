@@ -20,6 +20,12 @@ import {
   ISOAdobeCharset,
 } from "./charsets.js";
 import { ExpertEncoding, StandardEncoding } from "./encodings.js";
+import {
+  MAX_OTHER_SUBR_OPERATIONS,
+  OTHER_SUBR_STACK_WORDS,
+  parseType1StackToken,
+  type1OtherSubrIdentityMask,
+} from "./pdfa_type1_othersubr_inspection.js";
 import { calculateSHA256 } from "./calculate_sha256.js";
 import { CFFStandardStrings } from "./cff_parser.js";
 import { decryptType1Eexec } from "./type1_parser.js";
@@ -81,6 +87,7 @@ const MAX_TYPE1_TRAILER = 4096;
 const MAX_TYPE1_ENTRIES = 65_535;
 // Lower slots include the fixed Flex, hint, Counter Control and MM roles.
 const FIRST_UNASSIGNED_OTHER_SUBR = 32;
+const MAX_STACK_OTHER_SUBR_PROBES = 64;
 
 const PRIVATE_LITERALS = new Set([
   "/BlueFuzz",
@@ -419,7 +426,7 @@ function takeType1Def(lexer) {
   return lexer.take("def");
 }
 
-function readType1OtherSubrs(lexer) {
+function readType1OtherSubrs(lexer, standardOperators) {
   if (!lexer.take("[")) {
     return null;
   }
@@ -432,7 +439,9 @@ function readType1OtherSubrs(lexer) {
   let curveOnlyFlex = true;
   let counterBufferEmpty = false;
   let counterControl = false;
+  let stackProbes = 0;
   const identity = new Set();
+  const stackIdentity = new Map();
   // The procedures are literal values. Advance over balanced procedure
   // delimiters without interpreting their instructions.
   while (lexer.take("{")) {
@@ -460,14 +469,21 @@ function readType1OtherSubrs(lexer) {
     }
     const knownCounter =
       !empty && count === 14 && counterBufferEmpty && takeCounterControl(lexer);
-    if (
-      !empty &&
-      !knownFlex &&
-      !knownHint &&
-      !knownCounter &&
-      !skipType1LiteralProcedure(lexer)
-    ) {
-      return null;
+    if (!empty && !knownFlex && !knownHint && !knownCounter) {
+      const proveStack =
+        standardOperators &&
+        count > FIRST_UNASSIGNED_OTHER_SUBR &&
+        stackProbes < MAX_STACK_OTHER_SUBR_PROBES;
+      if (proveStack) {
+        stackProbes++;
+      }
+      const mask = readType1LiteralProcedure(lexer, proveStack);
+      if (mask === null) {
+        return null;
+      }
+      if (mask) {
+        stackIdentity.set(count - 1, mask);
+      }
     }
     hintReplacement ||= knownHint;
     counterControl ||= knownCounter;
@@ -482,6 +498,7 @@ function readType1OtherSubrs(lexer) {
         hintReplacement,
         counterControl,
         identity,
+        stackIdentity,
         flex: count >= 3 && curveOnlyFlex ? "curve-only" : null,
       }
     : null;
@@ -534,20 +551,32 @@ function takeCounterControl(lexer) {
   );
 }
 
-function skipType1LiteralProcedure(lexer) {
+function readType1LiteralProcedure(lexer, proveStack) {
   let depth = 1;
+  let operations = proveStack ? [] : null;
   while (depth) {
     const token = lexer.read();
     if (!token || depth > 16) {
-      return false;
+      return null;
     }
     if (token === "{") {
       depth++;
     } else if (token === "}") {
       depth--;
     }
+    if (depth && operations) {
+      const operation = parseType1StackToken(token);
+      if (
+        operation === undefined ||
+        operations.length === MAX_OTHER_SUBR_OPERATIONS
+      ) {
+        operations = null;
+      } else {
+        operations.push(operation);
+      }
+    }
   }
-  return true;
+  return operations ? type1OtherSubrIdentityMask(operations) : 0;
 }
 
 function takeUrwHintReplacement(lexer) {
@@ -762,7 +791,7 @@ function readType1Private(lexer, standardOperators) {
         return null;
       }
     } else if (key === "/OtherSubrs") {
-      otherSubrs = readType1OtherSubrs(lexer);
+      otherSubrs = readType1OtherSubrs(lexer, standardOperators);
       if (!otherSubrs) {
         return null;
       }
@@ -790,6 +819,9 @@ function readType1Private(lexer, standardOperators) {
     return null;
   }
   lexer.take("noaccess");
+  const stackWordsUnshadowed = [...OTHER_SUBR_STACK_WORDS].every(
+    word => !glyphs.has(word)
+  );
   return lexer.take(
     "put",
     "dup",
@@ -817,6 +849,8 @@ function readType1Private(lexer, standardOperators) {
           languageGroup === "1" &&
           rndStemUp === "false",
         otherSubrsIdentity: otherSubrs?.identity ?? new Set(),
+        otherSubrsStackIdentity:
+          (stackWordsUnshadowed && otherSubrs?.stackIdentity) || new Map(),
       }
     : null;
 }

@@ -43,6 +43,7 @@ import {
   readPdfAType1Program,
 } from "./pdfa_type1_inspection.js";
 import { BaseStream } from "./base_stream.js";
+import { checkType1OutlineBounds } from "./pdfa_type1_geometry_inspection.js";
 import { decryptType1CharString } from "./type1_parser.js";
 import { EvaluatorPreprocessor } from "./evaluator.js";
 import { FlateStream } from "./flate_stream.js";
@@ -1037,6 +1038,7 @@ class PdfAFontInspection {
       otherSubrsFlex: program?.otherSubrsFlex,
       otherSubrsCounterControl: program?.otherSubrsCounterControl,
       otherSubrsIdentity: program?.otherSubrsIdentity,
+      otherSubrsStackIdentity: program?.otherSubrsStackIdentity,
       blueShift: program?.blueShift,
       budget: this.type1Budget,
     };
@@ -1083,6 +1085,11 @@ class PdfAFontInspection {
       let outline;
       if (present && inspectOutline) {
         if (!outlineByName.has(name)) {
+          let boundsStatus = "pass";
+          const fontBBox =
+            program.paintType === 0 && program.fontBBox?.some(value => value)
+              ? program.fontBBox
+              : null;
           const result = inspectPdfAType1CharString(
             decryptType1CharString(glyph, program.lenIV),
             getSubr,
@@ -1090,9 +1097,17 @@ class PdfAFontInspection {
               ...options,
               inspectSeac: args =>
                 inspectPdfAType1Seac(args, program, inspectComponent),
+              onOutline: fontBBox
+                ? glyphOutline => {
+                    boundsStatus = checkType1OutlineBounds(
+                      fontBBox,
+                      glyphOutline
+                    );
+                  }
+                : undefined,
             }
           );
-          outlineByName.set(name, result);
+          outlineByName.set(name, result === "pass" ? boundsStatus : result);
         }
         outline = outlineByName.get(name);
       }

@@ -13,45 +13,35 @@
  * limitations under the License.
  */
 
+import {
+  addType1Intervals,
+  checkType1OutlineBounds,
+  subtractType1Intervals,
+  translateType1Bounds,
+} from "./pdfa_type1_geometry_inspection.js";
 import { StandardEncoding } from "./encodings.js";
 
 const CHARACTER_SPACE = [-2000, -2000, 2000, 2000];
 
-function combineBounds(base, accent, dx, dy) {
+function combineBounds(base, accent) {
   if (!accent) {
     return base;
   }
-  const placed = [
-    accent[0] + dx,
-    accent[1] + dy,
-    accent[2] + dx,
-    accent[3] + dy,
-  ];
   if (!base) {
-    return placed;
+    return accent;
   }
   return [
-    Math.min(base[0], placed[0]),
-    Math.min(base[1], placed[1]),
-    Math.max(base[2], placed[2]),
-    Math.max(base[3], placed[3]),
+    Math.min(base[0], accent[0]),
+    Math.min(base[1], accent[1]),
+    Math.max(base[2], accent[2]),
+    Math.max(base[3], accent[3]),
   ];
-}
-
-function contains(bounds, outline) {
-  return (
-    !outline ||
-    (bounds[0] <= outline[0] &&
-      bounds[1] <= outline[1] &&
-      bounds[2] >= outline[2] &&
-      bounds[3] >= outline[3])
-  );
 }
 
 // Adobe Type 1 Font Format, section 6.4. Components are resolved through the
 // original Type 1 encoding, independently of any PDF Encoding overrides.
 function inspectPdfAType1Seac(
-  { asb, adx, ady, base, accent, metrics },
+  { base, accent, metricBounds, offsetBounds },
   { encoding, glyphs, fontBBox, paintType },
   inspectComponent
 ) {
@@ -76,58 +66,62 @@ function inspectPdfAType1Seac(
   if (baseOutline.status === "fail" || accentOutline.status === "fail") {
     return { status: "fail" };
   }
-  if (!baseOutline.metrics || !accentOutline.metrics) {
+  if (!baseOutline.metricBounds || !accentOutline.metricBounds) {
     return { status: "unknown" };
   }
-  const baseMetrics = baseOutline.metrics;
-  if (
-    metrics.sbx !== baseMetrics.sbx ||
-    metrics.sby !== baseMetrics.sby ||
-    metrics.wx !== baseMetrics.wx ||
-    metrics.wy !== baseMetrics.wy ||
-    accentOutline.metrics.sbx !== asb
-  ) {
+  const accentMetrics = accentOutline.metricBounds;
+  const { asb, adx, ady } = offsetBounds;
+  const metricPairs = Object.entries(metricBounds).map(([name, interval]) => [
+    interval,
+    baseOutline.metricBounds[name],
+  ]);
+  metricPairs.push([asb, accentMetrics.sbx]);
+  let exactMetrics = true;
+  for (const [[low, high], [otherLow, otherHigh]] of metricPairs) {
+    if (high < otherLow || low > otherHigh) {
+      return { status: "fail" };
+    }
+    exactMetrics &&= low === high && low === otherLow && low === otherHigh;
+  }
+  if (fontBBox?.every(value => value === 0)) {
     return { status: "fail" };
   }
+
   if (
     !fontBBox ||
     paintType !== 0 ||
-    metrics.sby !== 0 ||
-    accentOutline.metrics.sby !== 0
+    !exactMetrics ||
+    metricBounds.sby.some(value => value !== 0) ||
+    accentMetrics.sby.some(value => value !== 0)
   ) {
     return { status: "unknown" };
   }
 
   // The accent program's coordinates include its own sidebearing. Place
   // that outline at the prescribed displacement from the base bearing.
-  const dx = metrics.sbx + adx - asb;
-  const endpointBBox = combineBounds(
-    baseOutline.endpointBBox,
-    accentOutline.endpointBBox,
-    dx,
-    ady
+  const dx = subtractType1Intervals(
+    addType1Intervals(metricBounds.sbx, adx),
+    asb
   );
-  const controlBBox = combineBounds(
-    baseOutline.controlBBox,
-    accentOutline.controlBBox,
-    dx,
-    ady
+  const innerBBox = combineBounds(
+    baseOutline.innerBBox,
+    translateType1Bounds(accentOutline.innerBBox, dx, ady, true)
   );
-  if (
-    !contains(fontBBox, endpointBBox) ||
-    !contains(CHARACTER_SPACE, endpointBBox)
-  ) {
+  const outerBBox = combineBounds(
+    baseOutline.outerBBox,
+    translateType1Bounds(accentOutline.outerBBox, dx, ady)
+  );
+  const outline = { innerBBox, outerBBox };
+  const fontStatus = checkType1OutlineBounds(fontBBox, outline);
+  const spaceStatus = checkType1OutlineBounds(CHARACTER_SPACE, outline);
+  if (fontStatus === "fail" || spaceStatus === "fail") {
     return { status: "fail" };
   }
-  // A cubic's control hull can extend beyond its actual extrema. Exceeding
-  // the box with the hull alone is inconclusive rather than a violation.
-  if (
-    !contains(fontBBox, controlBBox) ||
-    !contains(CHARACTER_SPACE, controlBBox)
-  ) {
-    return { status: "unknown" };
-  }
-  return { status: "pass", endpointBBox, controlBBox };
+  return {
+    status:
+      fontStatus === "pass" && spaceStatus === "pass" ? "pass" : "unknown",
+    ...outline,
+  };
 }
 
 export { inspectPdfAType1Seac };
