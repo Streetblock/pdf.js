@@ -34,6 +34,7 @@ const OTHER_SUBR_STACK_WORDS = new Set([
   "mul",
   "neg",
   "pop",
+  "repeat",
   "roll",
   "sub",
   "true",
@@ -47,7 +48,8 @@ function parseType1StackToken(token) {
   if (
     OTHER_SUBR_STACK_WORDS.has(token) &&
     token !== "if" &&
-    token !== "ifelse"
+    token !== "ifelse" &&
+    token !== "repeat"
   ) {
     return token;
   }
@@ -72,13 +74,17 @@ function parseProofBlock(tokens, cursor, depth) {
     if (depth >= MAX_PROOF_DEPTH) {
       return null;
     }
-    const whenTrue = parseProofBlock(tokens, cursor, depth + 1);
-    if (!whenTrue) {
+    const body = parseProofBlock(tokens, cursor, depth + 1);
+    if (!body) {
       return null;
     }
-    // Branches must be immediately supplied literal bodies. A procedure
-    // object placed on the operand stack is not part of this proof grammar.
+    // Control operators must have immediately supplied literal bodies.
+    // Procedure objects stored on the operand stack are outside this grammar.
     const next = tokens[cursor.at++];
+    if (next === "repeat") {
+      operations.push({ repeat: body });
+      continue;
+    }
     let whenFalse = [];
     if (next === "{") {
       whenFalse = parseProofBlock(tokens, cursor, depth + 1);
@@ -88,7 +94,7 @@ function parseProofBlock(tokens, cursor, depth) {
     } else if (next !== "if") {
       return null;
     }
-    operations.push({ whenTrue, whenFalse });
+    operations.push({ whenTrue: body, whenFalse });
   }
   return depth ? null : operations;
 }
@@ -260,6 +266,22 @@ function proveBranches({ whenTrue, whenFalse }, stack, budget) {
   );
 }
 
+function proveRepeat(body, stack, budget) {
+  const count = stack.pop();
+  if (!Number.isInteger(count) || count < 0 || count > budget.work) {
+    return false;
+  }
+  // Charge each iteration, including empty bodies, against the same budget
+  // used by nested blocks. The body receives no iteration operand.
+  budget.work -= count;
+  for (let i = 0; i < count; i++) {
+    if (!proveStackEffects(body, stack, budget)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function proveStackEffects(operations, stack, budget) {
   for (const operation of operations) {
     if (--budget.work < 0) {
@@ -268,7 +290,11 @@ function proveStackEffects(operations, stack, budget) {
     if (typeof operation === "number" || typeof operation === "boolean") {
       stack.push(operation);
     } else if (typeof operation === "object") {
-      if (!proveBranches(operation, stack, budget)) {
+      const verified =
+        "repeat" in operation
+          ? proveRepeat(operation.repeat, stack, budget)
+          : proveBranches(operation, stack, budget);
+      if (!verified) {
         return false;
       }
     } else if (!applyStackProofRule(stack, operation)) {
