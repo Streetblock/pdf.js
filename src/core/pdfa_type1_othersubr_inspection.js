@@ -28,6 +28,7 @@ const OTHER_SUBR_STACK_WORDS = new Set([
   "dup",
   "exch",
   "false",
+  "for",
   "if",
   "ifelse",
   "index",
@@ -47,6 +48,7 @@ function parseType1StackToken(token) {
   }
   if (
     OTHER_SUBR_STACK_WORDS.has(token) &&
+    token !== "for" &&
     token !== "if" &&
     token !== "ifelse" &&
     token !== "repeat"
@@ -81,8 +83,8 @@ function parseProofBlock(tokens, cursor, depth) {
     // Control operators must have immediately supplied literal bodies.
     // Procedure objects stored on the operand stack are outside this grammar.
     const next = tokens[cursor.at++];
-    if (next === "repeat") {
-      operations.push({ repeat: body });
+    if (next === "repeat" || next === "for") {
+      operations.push({ loop: next, body });
       continue;
     }
     let whenFalse = [];
@@ -266,15 +268,37 @@ function proveBranches({ whenTrue, whenFalse }, stack, budget) {
   );
 }
 
-function proveRepeat(body, stack, budget) {
-  const count = stack.pop();
+function proveLoop({ loop, body }, stack, budget) {
+  let count, initial, increment;
+  if (loop === "for") {
+    const limit = stack.pop();
+    increment = stack.pop();
+    initial = stack.pop();
+    if (
+      ![initial, increment, limit].every(Number.isInteger) ||
+      increment === 0
+    ) {
+      return false;
+    }
+    // The integer proof domain bounds all three operands. Include the limit
+    // when the step reaches it, and skip ranges that start beyond the limit.
+    count = Math.max(0, Math.floor((limit - initial) / increment) + 1);
+  } else {
+    count = stack.pop();
+  }
   if (!Number.isInteger(count) || count < 0 || count > budget.work) {
     return false;
   }
   // Charge each iteration, including empty bodies, against the same budget
-  // used by nested blocks. The body receives no iteration operand.
+  // used by nested blocks.
   budget.work -= count;
   for (let i = 0; i < count; i++) {
+    if (loop === "for") {
+      if (stack.length === MAX_PROOF_STACK) {
+        return false;
+      }
+      stack.push(initial + i * increment);
+    }
     if (!proveStackEffects(body, stack, budget)) {
       return false;
     }
@@ -291,8 +315,8 @@ function proveStackEffects(operations, stack, budget) {
       stack.push(operation);
     } else if (typeof operation === "object") {
       const verified =
-        "repeat" in operation
-          ? proveRepeat(operation.repeat, stack, budget)
+        "loop" in operation
+          ? proveLoop(operation, stack, budget)
           : proveBranches(operation, stack, budget);
       if (!verified) {
         return false;
