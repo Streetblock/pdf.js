@@ -20,6 +20,9 @@ const MAX_PROOF_DEPTH = 4;
 const MAX_PROOF_WORK = 96;
 const MAX_UNKNOWN_BRANCHES = 8;
 const MAX_LITERAL_RESULT = 32767;
+const REAL_FRACTION_BITS = 30;
+const REAL_SCALE = 2 ** REAL_FRACTION_BITS;
+const REAL_SCALE_BIGINT = BigInt(REAL_SCALE);
 const UNKNOWN_CONDITION = Symbol();
 const COMPARISON_WORDS = new Set(["eq", "ge", "gt", "le", "lt", "ne"]);
 const OTHER_SUBR_STACK_WORDS = new Set([
@@ -42,6 +45,35 @@ const OTHER_SUBR_STACK_WORDS = new Set([
   ...COMPARISON_WORDS,
 ]);
 
+function makeProofReal(value) {
+  if (
+    Math.abs(value) <= MAX_LITERAL_RESULT &&
+    Number.isInteger(value * REAL_SCALE) &&
+    Math.fround(value) === value
+  ) {
+    return { real: value || 0 };
+  }
+  return undefined;
+}
+
+function parseProofReal(token) {
+  const parts = /^([+-]?)(\d{0,5})\.(\d{0,30})$/.exec(token);
+  if (!parts || !(parts[2] || parts[3])) {
+    return undefined;
+  }
+  const [, sign, whole, fraction] = parts;
+  // Cancel the powers of five in the decimal denominator before converting
+  // to binary. Checking a rounded JavaScript parse can hide inexact literals.
+  const numerator = BigInt(fraction);
+  const fives = 5n ** BigInt(fraction.length);
+  if (numerator % fives !== 0n) {
+    return undefined;
+  }
+  const value =
+    Number(whole) + Number(numerator / fives) / 2 ** fraction.length;
+  return makeProofReal(sign === "-" ? -value : value);
+}
+
 function parseType1StackToken(token) {
   if (token === "true" || token === "false") {
     return token === "true";
@@ -55,7 +87,7 @@ function parseType1StackToken(token) {
   ) {
     return token;
   }
-  return /^[+-]?\d{1,2}$/.test(token) ? Number(token) : undefined;
+  return /^[+-]?\d{1,2}$/.test(token) ? Number(token) : parseProofReal(token);
 }
 
 function parseProofBlock(tokens, cursor, depth) {
@@ -101,9 +133,18 @@ function parseProofBlock(tokens, cursor, depth) {
   return depth ? null : operations;
 }
 
+function isProofReal(value) {
+  return typeof value === "object" && value !== null && "real" in value;
+}
+
+function knownNumberValue(value) {
+  return isProofReal(value) ? value.real : value;
+}
+
 function isProofNumber(value) {
   return (
     typeof value === "number" ||
+    isProofReal(value) ||
     (typeof value === "symbol" && value !== UNKNOWN_CONDITION)
   );
 }
@@ -116,11 +157,13 @@ function compareNumbers(stack, operator) {
   }
   let order = 0;
   if (left !== right) {
-    if (typeof left !== "number" || typeof right !== "number") {
+    const a = knownNumberValue(left);
+    const b = knownNumberValue(right);
+    if (typeof a !== "number" || typeof b !== "number") {
       stack.push(UNKNOWN_CONDITION);
       return true;
     }
-    order = Math.sign(left - right);
+    order = Math.sign(a - b);
   }
   const test = {
     eq: order === 0,
@@ -149,23 +192,42 @@ function preserveNumericOperand(stack, operator) {
     stack.push(right);
     return true;
   }
-  // Only fold bounded literal integers. The neutral operations above also
-  // preserve the object's numeric type for a symbolic input argument.
-  if (typeof left !== "number" || typeof right !== "number") {
+  // Only fold bounded constants. The integer identities above also preserve
+  // an input argument's numeric type. A real literal can promote an integer.
+  const a = knownNumberValue(left);
+  const b = knownNumberValue(right);
+  if (typeof a !== "number" || typeof b !== "number") {
     return false;
   }
   let value;
   if (operator === "add") {
-    value = left + right;
+    value = a + b;
   } else if (operator === "sub") {
-    value = left - right;
+    value = a - b;
   } else {
-    value = left * right;
+    value = a * b;
   }
   if (Math.abs(value) > MAX_LITERAL_RESULT) {
     return false;
   }
-  stack.push(value);
+  if (isProofReal(left) || isProofReal(right)) {
+    const real = makeProofReal(value);
+    if (!real) {
+      return false;
+    }
+    // Addition and subtraction on this bounded binary grid are exact in
+    // binary64. For multiplication, verify the product as scaled integers.
+    if (
+      operator === "mul" &&
+      BigInt(value * REAL_SCALE) * REAL_SCALE_BIGINT !==
+        BigInt(a * REAL_SCALE) * BigInt(b * REAL_SCALE)
+    ) {
+      return false;
+    }
+    stack.push(real);
+  } else {
+    stack.push(value);
+  }
   return true;
 }
 
@@ -232,6 +294,10 @@ function applyStackProofRule(stack, operator) {
       return preserveNumericOperand(stack, operator);
     case "neg": {
       const value = stack.pop();
+      if (isProofReal(value)) {
+        stack.push(makeProofReal(-value.real));
+        return true;
+      }
       // Negating the smallest PostScript integer promotes it to a real.
       // Only a bounded literal has a verified range for this operation.
       if (typeof value !== "number") {
@@ -248,7 +314,13 @@ function applyStackProofRule(stack, operator) {
 function matchingStacks(first, second) {
   return (
     first.length === second.length &&
-    first.every((value, i) => value === second[i])
+    first.every((value, i) => {
+      const other = second[i];
+      return (
+        value === other ||
+        (isProofReal(value) && isProofReal(other) && value.real === other.real)
+      );
+    })
   );
 }
 
@@ -268,24 +340,69 @@ function proveBranches({ whenTrue, whenFalse }, stack, budget) {
   );
 }
 
-function proveLoop({ loop, body }, stack, budget) {
-  let count, initial, increment;
-  if (loop === "for") {
-    const limit = stack.pop();
-    increment = stack.pop();
-    initial = stack.pop();
-    if (
-      ![initial, increment, limit].every(Number.isInteger) ||
-      increment === 0
-    ) {
+function proveFor(body, stack, budget) {
+  const boundary = stack.pop();
+  const step = stack.pop();
+  const start = stack.pop();
+  const limit = knownNumberValue(boundary);
+  const increment = knownNumberValue(step);
+  const initial = knownNumberValue(start);
+  const realCounters = isProofReal(start) || isProofReal(step);
+  if (
+    ![initial, increment, limit].every(value => typeof value === "number") ||
+    increment === 0 ||
+    (!realCounters && isProofReal(boundary))
+  ) {
+    return false;
+  }
+  const withinRange = value =>
+    increment > 0 ? value <= limit : value >= limit;
+  if (!withinRange(initial)) {
+    return true;
+  }
+
+  const proveProgression = (target, realFirst) => {
+    let value = initial;
+    let real = realFirst;
+    while (withinRange(value)) {
+      if (--budget.work < 0 || target.length === MAX_PROOF_STACK) {
+        return false;
+      }
+      target.push(real ? { real: value || 0 } : value);
+      if (!proveStackEffects(body, target, budget)) {
+        return false;
+      }
+      // Check every update, including the value used to exit the loop.
+      value += increment;
+      if (realCounters && Math.fround(value) !== value) {
+        return false;
+      }
+      real = realCounters;
+    }
+    return true;
+  };
+
+  if (realCounters && !isProofReal(start)) {
+    // With an integer start and a real step, allow either an integer first
+    // counter or conversion before the first iteration, only if both agree.
+    if (--budget.branches < 0) {
       return false;
     }
-    // The integer proof domain bounds all three operands. Include the limit
-    // when the step reaches it, and skip ranges that start beyond the limit.
-    count = Math.max(0, Math.floor((limit - initial) / increment) + 1);
-  } else {
-    count = stack.pop();
+    const alternate = stack.slice();
+    return (
+      proveProgression(stack, true) &&
+      proveProgression(alternate, false) &&
+      matchingStacks(stack, alternate)
+    );
   }
+  return proveProgression(stack, realCounters);
+}
+
+function proveLoop({ loop, body }, stack, budget) {
+  if (loop === "for") {
+    return proveFor(body, stack, budget);
+  }
+  const count = stack.pop();
   if (!Number.isInteger(count) || count < 0 || count > budget.work) {
     return false;
   }
@@ -293,12 +410,6 @@ function proveLoop({ loop, body }, stack, budget) {
   // used by nested blocks.
   budget.work -= count;
   for (let i = 0; i < count; i++) {
-    if (loop === "for") {
-      if (stack.length === MAX_PROOF_STACK) {
-        return false;
-      }
-      stack.push(initial + i * increment);
-    }
     if (!proveStackEffects(body, stack, budget)) {
       return false;
     }
@@ -311,7 +422,11 @@ function proveStackEffects(operations, stack, budget) {
     if (--budget.work < 0) {
       return false;
     }
-    if (typeof operation === "number" || typeof operation === "boolean") {
+    if (
+      typeof operation === "number" ||
+      typeof operation === "boolean" ||
+      isProofReal(operation)
+    ) {
       stack.push(operation);
     } else if (typeof operation === "object") {
       const verified =
