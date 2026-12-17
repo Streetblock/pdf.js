@@ -180,7 +180,7 @@ for (const [name, options] of cases) {
       const doc = await task.promise;
       const result = await doc.getEmbeddedFileInspection();
       results.set(name, normalize(result));
-      pdfAFileResults.set(name, await doc.getPdfAFileInspection());
+      pdfAFileResults.set(name, normalize(await doc.getPdfAFileInspection()));
       assert.equal(result.version, 1);
       assert.equal(result.parser.diagnosticsComplete, false);
       assert.equal(result.parser.recoveryMode, !!options.recovery);
@@ -416,16 +416,20 @@ test(
             });
             try {
               const doc = await task.promise;
-              const evidence = await doc.getEmbeddedFileInspection();
-              output.push([
+              // Preserve every byte of both evidence objects across Puppeteer's
+              // JSON transport, including the PDF/A metadata streams.
+              const evidence = [
                 name,
+                await doc.getEmbeddedFileInspection(),
+                await doc.getPdfAFileInspection(),
+              ];
+              output.push(
                 JSON.parse(
                   JSON.stringify(evidence, (_key, v) =>
                     v instanceof Uint8Array ? Array.from(v) : v
                   )
-                ),
-                await doc.getPdfAFileInspection(),
-              ]);
+                )
+              );
             } finally {
               await task.destroy();
             }
