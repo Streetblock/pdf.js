@@ -98,15 +98,17 @@ Still required before a conformity claim:
 5. Separate, full PDF/A-3 validation (fonts, colors, prohibited features,
    conformance-level requirements, etc.). Metadata identification is no proof.
 
-## Type 4 calculator boundary
+## Independent checks in the worker
 
-The [Streetblock ESM package](packages/pdfa-validator/README.md) contains the
-scalar calculator analysis. The transparency inspector retains stream access,
-Domain and Range checks, document budgets and the `PDF-SOFT-MASK` location.
-It calls the package directly inside the same worker. The public inspection
-messages and the version 1 evidence format are unchanged.
+The [Streetblock ESM package](packages/pdfa-validator/README.md) analyzes
+scalar Type 4 calculator programs, JP2 alpha channels and JPEG 2000 codestream
+structure. The transparency inspector retains stream access, filter handling,
+Domain and Range checks, PDF mask relationships, caching and document budgets.
+It maps the findings to `PDF-SOFT-MASK`, `PDF-JPX-ALPHA` and `PDF-JPX-CODESTREAM`
+with their PDF locations. The checks run directly inside the same worker.
+The public inspection messages and version 1 evidence format are unchanged.
 
-Run the standalone checks with `node --test packages/pdfa-validator/test/calculator.test.mjs`.
+Run the standalone checks with `node --test packages/pdfa-validator/test/*.test.mjs`.
 
 ## Reproduce tests
 
@@ -233,7 +235,6 @@ name-tree coverage. Non-predefined AFRelationship names remain open.
 `getEmbeddedFileInspection({ metadataOnly: true })` preserves the existing
 evidence format and reads only the original decoded XMP metadata stream.
 Attachment and association arrays are left empty in this mode.
-
 
 ### PDF/A font use
 

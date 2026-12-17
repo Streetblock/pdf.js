@@ -15,3 +15,5 @@
 
 // Keep this entry point usable in a browser worker and Node without PDF.js.
 export { inspectCalculator } from "./calculator.js";
+export { inspectJpxCodestream } from "./jpx_codestream.js";
+export { inspectJpxAlpha } from "./jpx.js";

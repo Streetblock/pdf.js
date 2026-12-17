@@ -17,6 +17,7 @@ import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { deflateSync } from "node:zlib";
 import { getDocument } from "../build/generic-legacy/build/pdf.mjs";
+import { grayAlphaBase64 } from "../packages/pdfa-validator/test/jp2-fixture.mjs";
 import { pathToFileURL } from "node:url";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
@@ -355,11 +356,17 @@ test(
   { skip: !process.env.PDFJS_TEST_BROWSER },
   async () => {
     const { default: puppeteer } = await import("puppeteer");
+    const { files } = JSON.parse(
+      await readFile(
+        new URL("../packages/pdfa-validator/package.json", import.meta.url)
+      )
+    );
+    const modules = new Set(files.map(file => "/" + file));
     const server = createServer(async (request, response) => {
       if (request.url === "/") {
         response.setHeader("Content-Type", "text/html");
         response.end("<!doctype html><title>PDF inspection test</title>");
-      } else if (["/index.js", "/calculator.js"].includes(request.url)) {
+      } else if (modules.has(request.url)) {
         response.setHeader("Content-Type", "text/javascript");
         response.end(
           await readFile(
@@ -389,17 +396,33 @@ test(
       const page = await browser.newPage();
       await page.goto(`http://127.0.0.1:${server.address().port}/`);
       // Exercise the standalone ESM entry before loading any PDF.js code.
-      const standalone = await page.evaluate(async () => {
+      const standalone = await page.evaluate(async image => {
         // eslint-disable-next-line no-unsanitized/method
-        const { inspectCalculator } = await import(
-          new URL("/index.js", location.href).href
-        );
+        const api = await import(new URL("/index.js", location.href).href);
         const encode = new TextEncoder();
-        return ["{ dup mul }", "{ add }", "{ sqrt }"].map(
-          source => inspectCalculator(encode.encode(source), [-1, 1]).status
+        const calculator = ["{ dup mul }", "{ add }", "{ sqrt }"].map(
+          source => api.inspectCalculator(encode.encode(source), [-1, 1]).status
         );
+        const jp2 = Uint8Array.from(atob(image), ch => ch.charCodeAt(0));
+        const alpha = api.inspectJpxAlpha(jp2, 1);
+        const stream = api.inspectJpxCodestream(jp2);
+        jp2[jp2.length - 1] = 0; // Corrupt EOC without changing the header.
+        return {
+          calculator,
+          alpha: [alpha.status, alpha.transparent],
+          stream: [stream.status, stream.counts.tiles],
+          damaged: [
+            api.inspectJpxAlpha(jp2, 1).status,
+            api.inspectJpxCodestream(jp2).status,
+          ],
+        };
+      }, grayAlphaBase64);
+      assert.deepEqual(standalone, {
+        calculator: ["pass", "fail", "unknown"],
+        alpha: ["pass", true],
+        stream: ["pass", 1],
+        damaged: ["pass", "fail"],
       });
-      assert.deepEqual(standalone, ["pass", "fail", "unknown"]);
       const browserResults = await page.evaluate(
         async inputs => {
           // Fixed module URL served by the local test server.

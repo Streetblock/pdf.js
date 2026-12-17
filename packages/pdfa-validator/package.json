@@ -1,22 +1,26 @@
 {
   "name": "@streetblock/pdfa-validator",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "exports": "./index.js",
   "pdfa": {
     "apiVersion": 1,
     "checks": {
-      "type4Calculator": "calculator.js"
+      "type4Calculator": "calculator.js",
+      "jpxAlpha": "jpx.js",
+      "jpxCodestream": "jpx_codestream.js"
     }
   },
   "files": [
     "index.js",
-    "calculator.js"
+    "calculator.js",
+    "jpx.js",
+    "jpx_codestream.js"
   ],
   "sideEffects": false,
   "license": "Apache-2.0",
   "scripts": {
-    "test": "node --test test/calculator.test.mjs"
+    "test": "node --test test/*.test.mjs"
   }
 }

@@ -13,7 +13,7 @@
  * limitations under the License.
  */
 
-import { getJpxCodestream } from "./pdfa_jpx_inspection.js";
+import { getJpxCodestream } from "./jpx.js";
 
 const SOC = 0xff4f,
   SIZ = 0xff51,
