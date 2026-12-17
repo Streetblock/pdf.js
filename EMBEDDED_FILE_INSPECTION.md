@@ -6,9 +6,9 @@ This Streetblock extension exposes document-level embedded-file evidence through
 returned. An empty `issues` array is not a conformity result.
 
 Baseline: Mozilla PDF.js commit `58550d5b43b01e35154fc4aa15de5ff62602b4f3`.
-Work branch: `feat/invoice-pdf-inspection`.
-No production dependencies have been added. The fork uses the existing PDF.js
-build and development dependencies. The ZUGFeRD Viewer has not been migrated.
+Work branch: `feat/pdfa-unicode-mapping`.
+The ZUGFeRD viewer vendors the built API and worker. The worker includes a
+pinned [validator submodule](#independent-checks-in-the-worker).
 
 ## API
 
@@ -100,7 +100,7 @@ Still required before a conformity claim:
 
 ## Independent checks in the worker
 
-The [Streetblock ESM package](packages/pdfa-validator/README.md) analyzes
+The [Streetblock ESM package](https://github.com/Streetblock/pdfa-validator) analyzes
 scalar Type 4 calculator programs, JP2 alpha channels and JPEG 2000 codestream
 structure. The transparency inspector retains stream access, filter handling,
 Domain and Range checks, PDF mask relationships, caching and document budgets.
@@ -115,7 +115,28 @@ and Flex and seac handling. It passes the same interval map and subdivision
 budget through the geometry helpers. The font inspector owns rule locations
 and maps unresolved evidence to the document report.
 
-Run the standalone checks with `node --test packages/pdfa-validator/test/*.test.mjs`.
+### Getting and updating the validator
+
+The Git entry at `packages/pdfa-validator` pins the library commit. Initialize
+it after cloning or switching to this branch, and update it after pulling.
+
+```sh
+git submodule update --init -- packages/pdfa-validator
+node --test packages/pdfa-validator/test/*.test.mjs
+```
+
+Make library changes in the standalone repository. To adopt a reviewed
+commit that is available there, fetch it and explicitly stage the new pin.
+
+```sh
+git -C packages/pdfa-validator fetch origin main
+git -C packages/pdfa-validator switch --detach "$VALIDATOR_COMMIT"
+node --test packages/pdfa-validator/test/*.test.mjs
+git add packages/pdfa-validator
+```
+
+Commit the pin before building for the viewer. The browser uses the bundled
+worker and never fetches the submodule at runtime.
 
 ## Reproduce tests
 

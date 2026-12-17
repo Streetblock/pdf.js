@@ -22,12 +22,16 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          submodules: true
 
       - name: Use Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: ${{ matrix.node-version }}
           cache: 'npm'
+
+      - name: Test standalone PDF/A checks
+        run: node --test packages/pdfa-validator/test/*.test.mjs
 
       - name: Install dependencies
         run: npm ci

@@ -1,0 +1,3 @@
+[submodule "packages/pdfa-validator"]
+	path = packages/pdfa-validator
+	url = https://github.com/Streetblock/pdfa-validator.git

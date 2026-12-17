@@ -3,6 +3,7 @@ on:
   push:
     paths:
       - 'gulpfile.mjs'
+      - 'packages/pdfa-validator'
       - 'external/**'
       - 'package-lock.json'
       - 'src/**'
@@ -15,6 +16,7 @@ on:
   pull_request:
     paths:
       - 'gulpfile.mjs'
+      - 'packages/pdfa-validator'
       - 'external/**'
       - 'package-lock.json'
       - 'src/**'
@@ -55,6 +57,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+          submodules: true
 
       - name: Use Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0

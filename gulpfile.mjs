@@ -312,6 +312,14 @@ function recordFileDeps(filename) {
   };
 }
 
+function requirePdfAValidator() {
+  if (!fs.existsSync("packages/pdfa-validator/index.js")) {
+    throw new Error(
+      "Missing PDF/A checks. Run git submodule update --init -- packages/pdfa-validator"
+    );
+  }
+}
+
 function createWebpackConfig(
   defines,
   output,
@@ -321,6 +329,7 @@ function createWebpackConfig(
     disableLicenseHeader = false,
   } = {}
 ) {
+  requirePdfAValidator();
   const versionInfo = !disableVersionInfo
     ? getVersionJSON()
     : { version: 0, commit: 0 };
@@ -2343,6 +2352,7 @@ function buildLibHelper(bundleDefines, inputStream, outputDir) {
 }
 
 function buildLib(defines, dir) {
+  requirePdfAValidator();
   const versionInfo = getVersionJSON();
 
   const bundleDefines = {
@@ -2946,6 +2956,13 @@ gulp.task("lint-bom", async function () {
         buffer[1] === 0xbb &&
         buffer[2] === 0xbf
       );
+    } catch (error) {
+      // Git lists submodules as directories. Some platforms allow opening
+      // a directory and reject only the subsequent read.
+      if (error.code === "EISDIR") {
+        return false;
+      }
+      throw error;
     } finally {
       await handle.close();
     }

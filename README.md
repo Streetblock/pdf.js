@@ -53,10 +53,14 @@ Browse the internal structure of a PDF document with https://mozilla.github.io/p
 
 ## Getting the Code
 
-To get a local copy of the current code, clone it using git:
+This Streetblock branch bundles the [PDF/A checks](https://github.com/Streetblock/pdfa-validator)
+in the existing worker. Clone the fork with its pinned submodule.
 
-    $ git clone https://github.com/mozilla/pdf.js.git
+    $ git clone --recurse-submodules --branch feat/pdfa-unicode-mapping https://github.com/Streetblock/pdf.js.git
     $ cd pdf.js
+
+After updating an existing checkout, run `git submodule update --init -- packages/pdfa-validator`.
+See [inspection and build instructions](EMBEDDED_FILE_INSPECTION.md#independent-checks-in-the-worker).
 
 Next, install Node.js via the [official package](https://nodejs.org) or via
 [nvm](https://github.com/creationix/nvm). If everything worked out, install
