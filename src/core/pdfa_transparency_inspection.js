@@ -16,7 +16,7 @@
 import { Dict, isName, Name } from "./primitives.js";
 import { BaseStream } from "./base_stream.js";
 import { FlateStream } from "./flate_stream.js";
-import { inspectCalculator } from "./pdfa_calculator_inspection.js";
+import { inspectCalculator } from "../../packages/pdfa-validator/index.js";
 import { inspectJpxAlpha } from "./pdfa_jpx_inspection.js";
 import { inspectJpxCodestream } from "./pdfa_jpx_codestream_inspection.js";
 import { JpxStream } from "./jpx_stream.js";

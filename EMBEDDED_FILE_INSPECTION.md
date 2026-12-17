@@ -98,6 +98,16 @@ Still required before a conformity claim:
 5. Separate, full PDF/A-3 validation (fonts, colors, prohibited features,
    conformance-level requirements, etc.). Metadata identification is no proof.
 
+## Type 4 calculator boundary
+
+The [Streetblock ESM package](packages/pdfa-validator/README.md) contains the
+scalar calculator analysis. The transparency inspector retains stream access,
+Domain and Range checks, document budgets and the `PDF-SOFT-MASK` location.
+It calls the package directly inside the same worker. The public inspection
+messages and the version 1 evidence format are unchanged.
+
+Run the standalone checks with `node --test packages/pdfa-validator/test/calculator.test.mjs`.
+
 ## Reproduce tests
 
 Install the existing dependencies with `npm ci`. No Java runtime is required by

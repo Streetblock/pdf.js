@@ -359,6 +359,13 @@ test(
       if (request.url === "/") {
         response.setHeader("Content-Type", "text/html");
         response.end("<!doctype html><title>PDF inspection test</title>");
+      } else if (["/index.js", "/calculator.js"].includes(request.url)) {
+        response.setHeader("Content-Type", "text/javascript");
+        response.end(
+          await readFile(
+            new URL(`../packages/pdfa-validator${request.url}`, import.meta.url)
+          )
+        );
       } else if (["/pdf.mjs", "/pdf.worker.mjs"].includes(request.url)) {
         response.setHeader("Content-Type", "text/javascript");
         response.end(
@@ -381,6 +388,18 @@ test(
       });
       const page = await browser.newPage();
       await page.goto(`http://127.0.0.1:${server.address().port}/`);
+      // Exercise the standalone ESM entry before loading any PDF.js code.
+      const standalone = await page.evaluate(async () => {
+        // eslint-disable-next-line no-unsanitized/method
+        const { inspectCalculator } = await import(
+          new URL("/index.js", location.href).href
+        );
+        const encode = new TextEncoder();
+        return ["{ dup mul }", "{ add }", "{ sqrt }"].map(
+          source => inspectCalculator(encode.encode(source), [-1, 1]).status
+        );
+      });
+      assert.deepEqual(standalone, ["pass", "fail", "unknown"]);
       const browserResults = await page.evaluate(
         async inputs => {
           // Fixed module URL served by the local test server.
