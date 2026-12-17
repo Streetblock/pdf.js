@@ -23,8 +23,6 @@ import {
 } from "../../packages/pdfa-validator/index.js";
 import { MacStandardGlyphOrdering } from "./fonts_utils.js";
 
-const macintosh = new TextDecoder("macintosh");
-
 // ISO 32000-1, Table 115: these Macintosh Roman glyph names differ from
 // those in the PDF MacRomanEncoding array.
 const macGlyphNames = MacRomanEncoding.slice();
@@ -49,14 +47,10 @@ for (const [code, name] of [
   macGlyphNames[code] = name;
 }
 
-// A string proves a Unicode mapping, undefined is a verified absence, and
-// null indicates unsupported or unverified input. Only original, embedded
-// non-symbolic TrueType programs are passed to this reader.
-function readPdfATrueTypeUnicode(
-  bytes,
-  getName,
-  { nativeEncoding = false } = {}
-) {
+// A ToUnicode destination and a declared glyph name can establish text
+// semantics even when the font does not define the selected glyph. Keep
+// both results separate and look only at the original program.
+function readPdfATrueType(bytes, { names, nativeEncoding, implicitBase }) {
   const mapping = readTrueTypeMapping(bytes, {
     nativeEncoding,
     standardGlyphNames: MacStandardGlyphOrdering,
@@ -65,45 +59,55 @@ function readPdfATrueTypeUnicode(
     return null;
   }
   const glyphsUnicode = getGlyphsUnicode();
-  return code => {
+  const unknown = { unicodeStatus: "unknown" };
+  function resolve(code) {
     if (nativeEncoding) {
       const gid = mapping.glyphIndex(code);
       if (gid === null) {
-        return null;
+        return unknown;
       }
-      return gid && isAdobeGlyphName(macGlyphNames[code])
-        ? macintosh.decode(Uint8Array.of(code))
-        : undefined;
+      return {
+        present: gid !== 0,
+        unicodeStatus:
+          gid && isAdobeGlyphName(macGlyphNames[code]) ? "pass" : "fail",
+      };
     }
-    const name = getName(code) || StandardEncoding[code];
+    const name = names[code] || (implicitBase && StandardEncoding[code]);
     if (!name || name === ".notdef" || !isAdobeGlyphName(name)) {
-      return undefined;
+      return { unicodeStatus: "fail" };
     }
     const unicode = glyphsUnicode[name];
     if (unicode === undefined) {
-      // The glyph list name stands for a sequence, not a scalar cmap key.
-      return null;
+      // A sequence is not a scalar cmap key.
+      return unknown;
     }
     const charCode = mapping.usesMac ? macGlyphNames.indexOf(name) : unicode;
-    const gid =
+    let gid =
       charCode >= 0 && charCode <= 0xffff ? mapping.glyphIndex(charCode) : 0;
-    if (gid === null) {
-      return null;
+    if (gid === 0) {
+      gid = mapping.postGlyphIndex(name);
     }
-    if (gid) {
-      return String.fromCodePoint(unicode);
-    }
-    const postGid = mapping.postGlyphIndex(name);
-    if (postGid === null) {
-      return null;
-    }
-    return postGid ? String.fromCodePoint(unicode) : undefined;
+    // A malformed index is inconclusive. An absent mapping after both
+    // lookups proves missing coverage, but not explicit .notdef use.
+    return gid === null
+      ? unknown
+      : {
+          present: gid !== 0,
+          unicodeStatus: gid ? "pass" : "fail",
+        };
+  }
+  const cache = [];
+  return {
+    hasWindowsUnicode: mapping.hasWindowsUnicode,
+    lookup(code) {
+      return (cache[code] ??= resolve(code));
+    },
   };
 }
 
 export {
   readPdfASymbolicTrueType,
-  readPdfATrueTypeUnicode,
+  readPdfATrueType,
   sfntSignature,
   trueTypeGlyphCount,
 };

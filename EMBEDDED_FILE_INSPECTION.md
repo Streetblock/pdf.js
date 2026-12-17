@@ -115,6 +115,14 @@ list, and decides when to use a name-based fallback. Symbolic glyph IDs
 do not establish a Unicode value. The renderer's repaired font is never
 used as evidence.
 
+For non-symbolic simple TrueType fonts, rule `6.2.11.6-2` checks the
+declared base encoding and all names in Differences. An embedded program
+with Differences must have a Microsoft Unicode (3, 1) cmap. The worker
+checks the selected glyph independently of ToUnicode, including when a
+valid Unicode destination exists for a missing glyph. Rendering mode 3
+exempts glyph presence, but the encoding rule still applies. An unsupported
+mapping leaves the affected check open.
+
 For Type 1 fonts the package computes contour bounds, checks counter groups
 and proves stack effects for supported OtherSubrs. The reader retains font
 decryption, name resolution, operator shadowing checks, CharString execution

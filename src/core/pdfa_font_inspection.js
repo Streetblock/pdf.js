@@ -19,6 +19,10 @@ import {
   readPdfAUnicodeMap,
 } from "./pdfa_unicode_inspection.js";
 import {
+  checkTrueTypeEncoding,
+  checkType1OutlineBounds,
+} from "../../packages/pdfa-validator/index.js";
+import {
   CIRCULAR_REF,
   Cmd,
   Dict,
@@ -34,7 +38,7 @@ import {
 } from "./pdfa_encoding_inspection.js";
 import {
   readPdfASymbolicTrueType,
-  readPdfATrueTypeUnicode,
+  readPdfATrueType,
   sfntSignature,
   trueTypeGlyphCount,
 } from "./pdfa_truetype_inspection.js";
@@ -43,7 +47,6 @@ import {
   readPdfAType1Program,
 } from "./pdfa_type1_inspection.js";
 import { BaseStream } from "./base_stream.js";
-import { checkType1OutlineBounds } from "../../packages/pdfa-validator/index.js";
 import { decryptType1CharString } from "./type1_parser.js";
 import { EvaluatorPreprocessor } from "./evaluator.js";
 import { FlateStream } from "./flate_stream.js";
@@ -59,12 +62,13 @@ import { Stream } from "./stream.js";
 
 const EMBEDDED = "6.2.11.4.1-1";
 const GLYPH = "6.2.11.4.1-2";
+const TTF_ENCODING = "6.2.11.6-2";
 const NOTDEF = "6.2.11.8-1";
 const UNICODE = "6.2.11.7.2-1";
 const UNICODE_VALUE = "6.2.11.7.2-2";
 const UNICODE_RULES = [UNICODE, UNICODE_VALUE];
 const FORBIDDEN_UNICODE_VALUES = ["\u0000", "\uFEFF", "\uFFFE"];
-const RULES = [EMBEDDED, GLYPH, NOTDEF, ...UNICODE_RULES];
+const RULES = [EMBEDDED, GLYPH, TTF_ENCODING, NOTDEF, ...UNICODE_RULES];
 const UNKNOWN = Symbol("unknown");
 const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
 const MAX_DEPTH = 32;
@@ -536,6 +540,10 @@ class PdfAFontInspection {
       value instanceof Dict
         ? resolvePdfAObject(this.xref, value.getRaw("BaseEncoding"))
         : value;
+    // Preserve unresolved indirect objects separately from a missing base.
+    if (typeof base === "symbol") {
+      return null;
+    }
     const baseName = base instanceof Name ? base.name : null;
     const table = baseName ? getEncoding(baseName) : null;
     const names = table?.slice() ?? [];
@@ -548,6 +556,8 @@ class PdfAFontInspection {
       names,
       predefined,
       differencesByCode,
+      hasDifferences: false,
+      allNamesInGlyphList: true,
       dictionary,
       nativeEncoding,
       implicitBase,
@@ -566,12 +576,15 @@ class PdfAFontInspection {
     if (!Array.isArray(differences) || differences.length > 1024) {
       return null;
     }
+    result.hasDifferences = true;
     let code = -1;
     for (const raw of differences) {
       const entry = this.resolve(raw);
       if (Number.isInteger(entry) && entry >= 0 && entry <= 255) {
         code = entry;
       } else if (entry instanceof Name && code >= 0 && code <= 255) {
+        // Later declarations change selection, not the set of names to check.
+        result.allNamesInGlyphList &&= isAdobeGlyphName(entry.name);
         differencesByCode.add(code);
         names[code++] = entry.name;
       } else {
@@ -856,6 +869,7 @@ class PdfAFontInspection {
       inspectSimpleGlyphs:
         symbolic ||
         (type1 && (encodingInfo?.predefined || encodingInfo?.implicitBase)),
+      trueType: undefined,
       nativeUnicode: undefined,
       simpleGlyph: undefined,
       program: null,
@@ -937,7 +951,7 @@ class PdfAFontInspection {
                 status = "pass";
                 if (
                   (info.usesNativeType1 ||
-                    info.usesNativeTrueType ||
+                    info.nonSymbolic ||
                     info.inspectSimpleGlyphs) &&
                   this.usesSupportedFilter(stream)
                 ) {
@@ -971,28 +985,42 @@ class PdfAFontInspection {
     return source.names;
   }
 
-  async readNativeUnicode(info) {
+  async checkTrueType(info, path) {
+    if (info.symbolic) {
+      return;
+    }
+    if (!info.nonSymbolic || !info.encodingInfo) {
+      this.unknown(
+        path,
+        "The TrueType flags or encoding could not be resolved.",
+        [TTF_ENCODING]
+      );
+      return;
+    }
+    const encoding = info.encodingInfo;
+    if (info.trueType === undefined) {
+      const { source, status } = await this.embedded(info);
+      const reader =
+        source && (info.usesNativeTrueType || encoding.predefined)
+          ? readPdfATrueType(source.bytes, encoding)
+          : null;
+      const finding = checkTrueTypeEncoding({
+        baseEncoding: encoding.baseName,
+        hasDifferences: encoding.hasDifferences,
+        allNamesInGlyphList: encoding.allNamesInGlyphList,
+        embedded: status === "unknown" ? undefined : status === "pass",
+        hasWindowsUnicode: reader?.hasWindowsUnicode,
+      });
+      info.trueType = { reader, finding };
+    }
+    const { status, detail } = info.trueType.finding;
+    this.note(TTF_ENCODING, status, path, detail);
+  }
+
+  async readType1Unicode(info) {
     const { source } = await this.embedded(info);
     if (!source) {
       return null;
-    }
-    const { encodingInfo } = info;
-    if (info.usesNativeTrueType) {
-      const readCode = readPdfATrueTypeUnicode(
-        source.bytes,
-        code => encodingInfo.names[code],
-        { nativeEncoding: encodingInfo.nativeEncoding }
-      );
-      return (
-        readCode &&
-        (code => {
-          const value = readCode(code);
-          if (value === null) {
-            return "unknown";
-          }
-          return value === undefined ? "fail" : "pass";
-        })
-      );
     }
     const names = this.type1Names(source);
     if (!names) {
@@ -1350,7 +1378,8 @@ class PdfAFontInspection {
 
   async show(strings, state, path, depth) {
     const { font, mode } = state;
-    const relevant = mode === 3 ? [NOTDEF, ...UNICODE_RULES] : RULES;
+    const relevant =
+      mode === 3 ? [TTF_ENCODING, NOTDEF, ...UNICODE_RULES] : RULES;
     if (!(font instanceof Dict)) {
       this.unknown(
         path,
@@ -1367,6 +1396,14 @@ class PdfAFontInspection {
     const type3 = isName(info.type, "Type3");
     const composite = isName(info.type, "Type0");
     const visible = mode !== 3 && mode !== UNKNOWN;
+    // Rendering mode 3 exempts embedding and glyph presence, not Encoding.
+    if (isName(info.type, "TrueType")) {
+      await this.checkTrueType(info, path);
+    } else if (!(info.type instanceof Name)) {
+      this.unknown(path, "The font subtype could not be resolved.", [
+        TTF_ENCODING,
+      ]);
+    }
     let program = null;
     if (mode === UNKNOWN) {
       this.unknown(path, "The text rendering mode could not be established.", [
@@ -1451,27 +1488,22 @@ class PdfAFontInspection {
         const { code, length, cid } = encoded;
         i += length;
         const mapped = info.unicode?.map?.lookup(code, length);
-        const usesNative =
-          info.usesNativeTrueType ||
-          (info.usesNativeType1 &&
-            !info.encodingInfo.differencesByCode.has(code));
-        if (
-          mapped === undefined &&
-          usesNative &&
-          info.unicode &&
-          info.nativeUnicode === undefined
-        ) {
-          info.nativeUnicode = await this.readNativeUnicode(info);
+        const trueTypeGlyph = info.trueType?.reader?.lookup(code);
+        let nativeStatus;
+        if (mapped === undefined && info.unicode) {
+          if (info.usesNativeTrueType) {
+            nativeStatus = trueTypeGlyph?.unicodeStatus;
+          } else if (
+            info.usesNativeType1 &&
+            !info.encodingInfo.differencesByCode.has(code)
+          ) {
+            if (info.nativeUnicode === undefined) {
+              info.nativeUnicode = await this.readType1Unicode(info);
+            }
+            nativeStatus = info.nativeUnicode?.(code);
+          }
         }
-        this.showUnicode(
-          encoded,
-          mapped,
-          mapped === undefined && usesNative
-            ? info.nativeUnicode?.(code)
-            : undefined,
-          info,
-          path
-        );
+        this.showUnicode(encoded, mapped, nativeStatus, info, path);
         if (composite) {
           if (!info.cidSystemConflict && (info.identity || cid !== undefined)) {
             this.showCid(info.identity ? code : cid, info, program, path);
@@ -1487,7 +1519,7 @@ class PdfAFontInspection {
         if (info.inspectSimpleGlyphs && info.simpleGlyph === undefined) {
           info.simpleGlyph = await this.readSimpleGlyphs(info);
         }
-        const glyph = info.simpleGlyph?.(code, visible);
+        const glyph = trueTypeGlyph ?? info.simpleGlyph?.(code, visible);
         const name = info.symbolic ? null : info.encodingInfo?.names[code];
         if (name === ".notdef" || glyph?.notdef) {
           this.note(
