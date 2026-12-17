@@ -21,6 +21,7 @@ import {
 import {
   checkTrueTypeEncoding,
   checkType1OutlineBounds,
+  readTrueTypeMapping,
 } from "../../packages/pdfa-validator/index.js";
 import {
   CIRCULAR_REF,
@@ -46,6 +47,10 @@ import {
   readPdfAType1Encoding,
   readPdfAType1Program,
 } from "./pdfa_type1_inspection.js";
+import {
+  resolvePdfAObject,
+  UNREADABLE_PDF_A_OBJECT,
+} from "./pdfa_object_inspection.js";
 import { BaseStream } from "./base_stream.js";
 import { decryptType1CharString } from "./type1_parser.js";
 import { EvaluatorPreprocessor } from "./evaluator.js";
@@ -57,7 +62,6 @@ import { inspectPdfAType1Seac } from "./pdfa_type1_seac_inspection.js";
 import { isAdobeGlyphName } from "./glyphlist.js";
 import { MissingDataException } from "./core_utils.js";
 import { readFlate } from "./pdfa_xref_inspection.js";
-import { resolvePdfAObject } from "./pdfa_object_inspection.js";
 import { Stream } from "./stream.js";
 
 const EMBEDDED = "6.2.11.4.1-1";
@@ -540,58 +544,73 @@ class PdfAFontInspection {
       value instanceof Dict
         ? resolvePdfAObject(this.xref, value.getRaw("BaseEncoding"))
         : value;
-    // Preserve unresolved indirect objects separately from a missing base.
-    if (typeof base === "symbol") {
-      return null;
+    // A broken mapping must not erase a proven violation in the dictionary.
+    const evidence = {};
+    if (base === UNREADABLE_PDF_A_OBJECT) {
+      return { mapping: null, evidence };
     }
     const baseName = base instanceof Name ? base.name : null;
+    evidence.baseEncoding = baseName;
     const table = baseName ? getEncoding(baseName) : null;
     const names = table?.slice() ?? [];
-    const predefined = UNICODE_ENCODINGS.has(baseName);
     const differencesByCode = new Set();
     const dictionary = value instanceof Dict;
     const nativeEncoding = absent(value);
-    const implicitBase = absent(base) && (dictionary || nativeEncoding);
-    const result = {
+    const mapping = {
       names,
-      predefined,
+      predefined: UNICODE_ENCODINGS.has(baseName),
       differencesByCode,
-      hasDifferences: false,
-      allNamesInGlyphList: true,
       dictionary,
       nativeEncoding,
-      implicitBase,
+      implicitBase: absent(base) && (dictionary || nativeEncoding),
       baseName,
     };
-    if (!(value instanceof Dict)) {
-      return result;
-    }
-    const differences = resolvePdfAObject(
-      this.xref,
-      value.getRaw("Differences")
-    );
+    const differences = dictionary
+      ? resolvePdfAObject(this.xref, value.getRaw("Differences"))
+      : null;
     if (absent(differences)) {
-      return result;
+      evidence.hasDifferences = false;
+      return { mapping, evidence };
     }
-    if (!Array.isArray(differences) || differences.length > 1024) {
-      return null;
+    if (!Array.isArray(differences)) {
+      return { mapping: null, evidence };
     }
-    result.hasDifferences = true;
+    evidence.hasDifferences = true;
+    if (differences.length > 1024) {
+      return { mapping: null, evidence };
+    }
     let code = -1;
+    let complete = true;
+    let placeholder = false;
     for (const raw of differences) {
       const entry = this.resolve(raw);
       if (Number.isInteger(entry) && entry >= 0 && entry <= 255) {
         code = entry;
-      } else if (entry instanceof Name && code >= 0 && code <= 255) {
-        // Later declarations change selection, not the set of names to check.
-        result.allNamesInGlyphList &&= isAdobeGlyphName(entry.name);
-        differencesByCode.add(code);
-        names[code++] = entry.name;
-      } else {
-        return null;
+        continue;
       }
+      if (!(entry instanceof Name)) {
+        complete = false;
+        code = -1;
+        continue;
+      }
+      // Check even superseded names. A reserved .notdef placeholder is
+      // inconclusive here. Rule 6.2.11.8-1 checks its actual selection.
+      if (entry.name === ".notdef") {
+        placeholder = true;
+      } else if (!isAdobeGlyphName(entry.name)) {
+        evidence.allNamesInGlyphList = false;
+      }
+      if (code < 0 || code > 255) {
+        complete = false;
+        continue;
+      }
+      differencesByCode.add(code);
+      names[code++] = entry.name;
     }
-    return result;
+    if (complete && !placeholder) {
+      evidence.allNamesInGlyphList ??= true;
+    }
+    return { mapping: complete ? mapping : null, evidence };
   }
 
   cidSystemInfo(dict) {
@@ -749,6 +768,7 @@ class PdfAFontInspection {
       encodingMap = null,
       cidMap = UNKNOWN,
       encodingInfo = null,
+      encodingEvidence = null,
       cidSystem = null,
       cidSystemConflict = false,
       cidUnicode = null,
@@ -820,7 +840,8 @@ class PdfAFontInspection {
         }
       }
     } else if (simple) {
-      encodingInfo = this.encoding(font);
+      ({ mapping: encodingInfo, evidence: encodingEvidence } =
+        this.encoding(font));
     }
     let unicode = null;
     if (simple) {
@@ -858,6 +879,7 @@ class PdfAFontInspection {
       encodingMap,
       cidMap,
       encodingInfo,
+      encodingEvidence,
       unicode,
       cidSystemConflict,
       cidUnicode,
@@ -989,27 +1011,31 @@ class PdfAFontInspection {
     if (info.symbolic) {
       return;
     }
-    if (!info.nonSymbolic || !info.encodingInfo) {
+    if (!info.nonSymbolic) {
       this.unknown(
         path,
-        "The TrueType flags or encoding could not be resolved.",
+        "The TrueType font flags could not be resolved unambiguously.",
         [TTF_ENCODING]
       );
       return;
     }
-    const encoding = info.encodingInfo;
     if (info.trueType === undefined) {
+      const { encodingInfo, encodingEvidence } = info;
       const { source, status } = await this.embedded(info);
       const reader =
-        source && (info.usesNativeTrueType || encoding.predefined)
-          ? readPdfATrueType(source.bytes, encoding)
+        source && (info.usesNativeTrueType || encodingInfo?.predefined)
+          ? readPdfATrueType(source.bytes, encodingInfo)
           : null;
+      let hasWindowsUnicode = reader?.hasWindowsUnicode;
+      if (!encodingInfo && encodingEvidence.hasDifferences && source) {
+        hasWindowsUnicode = readTrueTypeMapping(
+          source.bytes
+        )?.hasWindowsUnicode;
+      }
       const finding = checkTrueTypeEncoding({
-        baseEncoding: encoding.baseName,
-        hasDifferences: encoding.hasDifferences,
-        allNamesInGlyphList: encoding.allNamesInGlyphList,
+        ...encodingEvidence,
         embedded: status === "unknown" ? undefined : status === "pass",
-        hasWindowsUnicode: reader?.hasWindowsUnicode,
+        hasWindowsUnicode,
       });
       info.trueType = { reader, finding };
     }

@@ -283,7 +283,8 @@ Attachment and association arrays are left empty in this mode.
 
 The version-1 file inspection includes an optional `fonts` group of findings
 and counts for PDF/A rules 6.2.11.4.1-1 (embedded font programs),
-6.2.11.4.1-2 (used glyph presence), and 6.2.11.8-1 (.notdef). Evidence
+6.2.11.4.1-2 (used glyph presence), 6.2.11.6-2 (non-symbolic TrueType
+encoding), 6.2.11.7.2-1 and -2 (Unicode), and 6.2.11.8-1 (.notdef). Evidence
 comes from the original decoded contents and PDF font dictionaries. The
 renderer, its substitutes, Unicode conversion and repaired font tables
 are not used. The scanner follows shown text, the graphics-state stack,
@@ -291,9 +292,13 @@ page resources, and invoked Form and Type 3 content. Only text rendering
 mode 3 is exempt from embedding and glyph presence. Glyph zero is a
 separate prohibited reference, including in invisible text.
 
-Used-glyph coverage currently includes explicitly encoded Type 3
-procedures and Identity-H/V CIDFontType2 glyph mapping with original
-TrueType maxp, loca and glyf tables. A zero-length outline is allowed.
+Used-glyph coverage includes supported simple TrueType and Type 1 fonts,
+explicitly encoded Type 3 procedures and Identity-H/V CIDFontType2 glyph
+mapping with original TrueType maxp, loca and glyf tables. A zero-length
+outline is allowed. Damaged Differences entries prevent a positive mapping
+but do not erase a known invalid base or glyph name. A reserved .notdef
+placeholder alone leaves the name check open. Using that placeholder in
+shown text is a separate failure.
 Other glyph mappings and opaque appearance, pattern, soft-mask and
 inline-image paths stay open. Unfiltered and single-Flate streams are
 read with bounded byte and traversal budgets. This is a partial font
