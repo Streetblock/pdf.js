@@ -1,8 +1,8 @@
 # Streetblock PDF/A validator
 
 This private ESM package inspects scalar Type 4 calculator programs used as
-soft-mask transfer functions and JPEG 2000 images in JP2 containers. Each
-function returns a finding about the supplied bytes. A document-level PDF/A
+soft-mask transfer functions, JPEG 2000 images in JP2 containers and selected
+Type 1 font structures. A document-level PDF/A
 decision also requires a PDF parser, profile rules and a report.
 
 The package runs locally in Node, browsers and web workers. Copy the package
@@ -63,6 +63,39 @@ const stream = inspectJpxCodestream(jp2Bytes);
 
 Neither check decodes image packets or verifies rendered pixels. The caller
 handles PDF filters, document-wide limits, object reuse, rule IDs and locations.
+
+## Type 1 API v1
+
+The caller parses and decrypts the font, resolves glyphs and subroutines,
+and supplies numbers, points or PostScript tokens. The package does not
+execute PostScript. Keep the following state local to each inspection.
+
+```js
+import { checkType1OutlineBounds, includeType1CubicBounds } from "./index.js";
+
+const outline = { innerBBox: null, outerBBox: null };
+const numbers = new Map();
+const budget = { remaining: 32 };
+const points = [0, 4, 4, 0].map((y, x) => ({ x, y }));
+includeType1CubicBounds(outline, numbers, points, true, budget);
+checkType1OutlineBounds([0, 0, 3, 3], outline); // "pass"
+```
+
+- **Contours.** Accumulate line and cubic bounds in the same `outline`.
+  Use the same `numbers` map when recording sums and quotients. The cubic
+  helper consumes the caller's subdivision budget. The outer box proves
+  containment, the inner box can establish a violation. If neither proves
+  the result, the check returns `unknown`.
+- **Counter control.** `checkType1CounterControl(args)` expects the horizontal
+  and vertical groups in PostScript pop order. It returns `pass`, `fail` or
+  `unknown` when the argument limit is exceeded.
+- **OtherSubrs.** `type1OtherSubrStackReturns(tokens)` takes the tokens of the
+  procedure body without its outer braces. It returns a fresh `Int8Array`
+  indexed by input argument count. Each entry gives the proven number of
+  original arguments returned, or `-1` for an unproven count. A `null`
+  result means no count was proven. The caller must check for shadowed
+  operators using the read-only `OTHER_SUBR_STACK_WORDS` list before relying
+  on the result.
 
 ## Tests
 

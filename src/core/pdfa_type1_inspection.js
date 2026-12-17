@@ -24,7 +24,7 @@ import {
   MAX_OTHER_SUBR_TOKENS,
   OTHER_SUBR_STACK_WORDS,
   type1OtherSubrStackReturns,
-} from "./pdfa_type1_othersubr_inspection.js";
+} from "../../packages/pdfa-validator/index.js";
 import { calculateSHA256 } from "./calculate_sha256.js";
 import { CFFStandardStrings } from "./cff_parser.js";
 import { decryptType1Eexec } from "./type1_parser.js";
@@ -814,7 +814,7 @@ function readType1Private(lexer, standardOperators) {
     return null;
   }
   lexer.take("noaccess");
-  const stackWordsUnshadowed = [...OTHER_SUBR_STACK_WORDS].every(
+  const stackWordsUnshadowed = OTHER_SUBR_STACK_WORDS.every(
     word => !glyphs.has(word)
   );
   return lexer.take(

@@ -15,15 +15,13 @@
 
 import {
   checkType1CounterControl,
-  MAX_TYPE1_COUNTER_ARGS,
-} from "./pdfa_type1_counter_inspection.js";
-import {
   getType1NumberBounds,
   includeType1CubicBounds,
   includeType1LineBounds,
+  MAX_TYPE1_COUNTER_ARGS,
   recordType1Quotient,
   recordType1Sum,
-} from "./pdfa_type1_geometry_inspection.js";
+} from "../../packages/pdfa-validator/index.js";
 import { countType1ResultPops } from "./type1_parser.js";
 import { StandardEncoding } from "./encodings.js";
 

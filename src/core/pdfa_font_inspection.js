@@ -43,7 +43,7 @@ import {
   readPdfAType1Program,
 } from "./pdfa_type1_inspection.js";
 import { BaseStream } from "./base_stream.js";
-import { checkType1OutlineBounds } from "./pdfa_type1_geometry_inspection.js";
+import { checkType1OutlineBounds } from "../../packages/pdfa-validator/index.js";
 import { decryptType1CharString } from "./type1_parser.js";
 import { EvaluatorPreprocessor } from "./evaluator.js";
 import { FlateStream } from "./flate_stream.js";

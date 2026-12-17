@@ -407,6 +407,22 @@ test(
         const alpha = api.inspectJpxAlpha(jp2, 1);
         const stream = api.inspectJpxCodestream(jp2);
         jp2[jp2.length - 1] = 0; // Corrupt EOC without changing the header.
+        const outline = { innerBBox: null, outerBBox: null };
+        api.includeType1CubicBounds(
+          outline,
+          new Map(),
+          [0, 4, 4, 0].map((y, x) => ({ x, y }))
+        );
+        const loop = step =>
+          api.type1OtherSubrStackReturns([
+            "0",
+            step,
+            "1",
+            "{",
+            "pop",
+            "}",
+            "for",
+          ]);
         return {
           calculator,
           alpha: [alpha.status, alpha.transparent],
@@ -415,6 +431,13 @@ test(
             api.inspectJpxAlpha(jp2, 1).status,
             api.inspectJpxCodestream(jp2).status,
           ],
+          outline: [3, 2].map(top =>
+            api.checkType1OutlineBounds([0, 0, 3, top], outline)
+          ),
+          counters: [-2, 2].map(width =>
+            api.checkType1CounterControl([1, 4, width, 0])
+          ),
+          otherSubrs: [loop(".5")[1], loop(".1")],
         };
       }, grayAlphaBase64);
       assert.deepEqual(standalone, {
@@ -422,6 +445,9 @@ test(
         alpha: ["pass", true],
         stream: ["pass", 1],
         damaged: ["pass", "fail"],
+        outline: ["pass", "fail"],
+        counters: ["pass", "fail"],
+        otherSubrs: [1, null],
       });
       const browserResults = await page.evaluate(
         async inputs => {

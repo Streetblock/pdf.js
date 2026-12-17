@@ -25,7 +25,7 @@ const REAL_SCALE = 2 ** REAL_FRACTION_BITS;
 const REAL_SCALE_BIGINT = BigInt(REAL_SCALE);
 const UNKNOWN_CONDITION = Symbol();
 const COMPARISON_WORDS = new Set(["eq", "ge", "gt", "le", "lt", "ne"]);
-const OTHER_SUBR_STACK_WORDS = new Set([
+const STACK_WORDS = new Set([
   "add",
   "copy",
   "dup",
@@ -44,6 +44,9 @@ const OTHER_SUBR_STACK_WORDS = new Set([
   "true",
   ...COMPARISON_WORDS,
 ]);
+// The font reader checks for shadowed operators. Never expose the mutable
+// lookup set to callers of the standalone package.
+const OTHER_SUBR_STACK_WORDS = Object.freeze([...STACK_WORDS]);
 
 function makeProofReal(value) {
   if (
@@ -79,7 +82,7 @@ function parseType1StackToken(token) {
     return token === "true";
   }
   if (
-    OTHER_SUBR_STACK_WORDS.has(token) &&
+    STACK_WORDS.has(token) &&
     token !== "for" &&
     token !== "if" &&
     token !== "ifelse" &&

@@ -18,7 +18,7 @@ import {
   checkType1OutlineBounds,
   subtractType1Intervals,
   translateType1Bounds,
-} from "./pdfa_type1_geometry_inspection.js";
+} from "../../packages/pdfa-validator/index.js";
 import { StandardEncoding } from "./encodings.js";
 
 const CHARACTER_SPACE = [-2000, -2000, 2000, 2000];

@@ -108,6 +108,13 @@ It maps the findings to `PDF-SOFT-MASK`, `PDF-JPX-ALPHA` and `PDF-JPX-CODESTREAM
 with their PDF locations. The checks run directly inside the same worker.
 The public inspection messages and version 1 evidence format are unchanged.
 
+For Type 1 fonts the package computes contour bounds, checks counter groups
+and proves stack effects for supported OtherSubrs. The reader retains font
+decryption, name resolution, operator shadowing checks, CharString execution
+and Flex and seac handling. It passes the same interval map and subdivision
+budget through the geometry helpers. The font inspector owns rule locations
+and maps unresolved evidence to the document report.
+
 Run the standalone checks with `node --test packages/pdfa-validator/test/*.test.mjs`.
 
 ## Reproduce tests
