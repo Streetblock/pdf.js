@@ -60,11 +60,12 @@ function readPdfATrueType(bytes, { names, nativeEncoding, implicitBase }) {
   }
   const glyphsUnicode = getGlyphsUnicode();
   const unknown = { unicodeStatus: "unknown" };
+  const outside = { present: false, unicodeStatus: "unknown" };
   function resolve(code) {
     if (nativeEncoding) {
       const gid = mapping.glyphIndex(code);
       if (gid === null) {
-        return unknown;
+        return mapping.isGlyphIndexOutOfRange(code) ? outside : unknown;
       }
       return {
         present: gid !== 0,
@@ -84,11 +85,14 @@ function readPdfATrueType(bytes, { names, nativeEncoding, implicitBase }) {
     const charCode = mapping.usesMac ? macGlyphNames.indexOf(name) : unicode;
     let gid =
       charCode >= 0 && charCode <= 0xffff ? mapping.glyphIndex(charCode) : 0;
+    if (gid === null) {
+      return mapping.isGlyphIndexOutOfRange(charCode) ? outside : unknown;
+    }
     if (gid === 0) {
       gid = mapping.postGlyphIndex(name);
     }
-    // A malformed index is inconclusive. An absent mapping after both
-    // lookups proves missing coverage, but not explicit .notdef use.
+    // An absent mapping after both lookups proves missing coverage, but
+    // does not establish explicit .notdef use.
     return gid === null
       ? unknown
       : {

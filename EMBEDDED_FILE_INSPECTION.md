@@ -123,6 +123,18 @@ valid Unicode destination exists for a missing glyph. Rendering mode 3
 exempts glyph presence, but the encoding rule still applies. An unsupported
 mapping leaves the affected check open.
 
+The Symbolic bit selects the lookup path for a resolved Flags integer.
+Zero and contradictory flags still select a path. Missing or unreadable
+flags leave both paths open. Rules `6.2.11.6-3` and `6.2.11.6-4` check
+the PDF encoding and the original symbolic cmap directory separately.
+An index beyond the original glyph array proves missing glyph coverage
+without proving .notdef use. Conflicting duplicate mappings stay open.
+
+For Type 0 fonts, the adapter resolves Encoding, UseCMap and CIDSystemInfo.
+The library identifies the predefined collections from ISO 32000-1,
+Tables 118 and 119. A renderer may support additional names. Successful
+Unicode decoding does not exempt such CMaps from embedding requirements.
+
 For Type 1 fonts the package computes contour bounds, checks counter groups
 and proves stack effects for supported OtherSubrs. The reader retains font
 decryption, name resolution, operator shadowing checks, CharString execution
@@ -282,8 +294,9 @@ Attachment and association arrays are left empty in this mode.
 ### PDF/A font use
 
 The version-1 file inspection includes an optional `fonts` group of findings
-and counts for PDF/A rules 6.2.11.4.1-1 (embedded font programs),
-6.2.11.4.1-2 (used glyph presence), 6.2.11.6-2 (non-symbolic TrueType
+and counts for PDF/A rules 6.2.11.3.1-1 (CID collections), 6.2.11.3.3-1
+and -3 (Encoding CMaps), 6.2.11.4.1-1 (embedded font programs),
+6.2.11.4.1-2 (used glyph presence), 6.2.11.6-2 through -4 (TrueType
 encoding), 6.2.11.7.2-1 and -2 (Unicode), and 6.2.11.8-1 (.notdef). Evidence
 comes from the original decoded contents and PDF font dictionaries. The
 renderer, its substitutes, Unicode conversion and repaired font tables

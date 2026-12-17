@@ -19,8 +19,12 @@ import {
   readPdfAUnicodeMap,
 } from "./pdfa_unicode_inspection.js";
 import {
+  checkCidSystemInfo,
+  checkSymbolicTrueTypeCmap,
+  checkSymbolicTrueTypeEncoding,
   checkTrueTypeEncoding,
   checkType1OutlineBounds,
+  predefinedCidSystem,
   readTrueTypeMapping,
 } from "../../packages/pdfa-validator/index.js";
 import {
@@ -64,15 +68,24 @@ import { MissingDataException } from "./core_utils.js";
 import { readFlate } from "./pdfa_xref_inspection.js";
 import { Stream } from "./stream.js";
 
+const CID_SYSTEM = "6.2.11.3.1-1";
+const CMAP_EMBEDDED = "6.2.11.3.3-1";
+const CMAP_REFERENCE = "6.2.11.3.3-3";
+const CID_RULES = [CID_SYSTEM, CMAP_EMBEDDED, CMAP_REFERENCE];
 const EMBEDDED = "6.2.11.4.1-1";
 const GLYPH = "6.2.11.4.1-2";
 const TTF_ENCODING = "6.2.11.6-2";
+const SYMBOLIC_ENCODING = "6.2.11.6-3";
+const SYMBOLIC_CMAP = "6.2.11.6-4";
+const TTF_RULES = [TTF_ENCODING, SYMBOLIC_ENCODING, SYMBOLIC_CMAP];
 const NOTDEF = "6.2.11.8-1";
 const UNICODE = "6.2.11.7.2-1";
 const UNICODE_VALUE = "6.2.11.7.2-2";
 const UNICODE_RULES = [UNICODE, UNICODE_VALUE];
 const FORBIDDEN_UNICODE_VALUES = ["\u0000", "\uFEFF", "\uFFFE"];
-const RULES = [EMBEDDED, GLYPH, TTF_ENCODING, NOTDEF, ...UNICODE_RULES];
+const ENCODING_RULES = [...CID_RULES, ...TTF_RULES];
+const TEXT_RULES = [...ENCODING_RULES, NOTDEF, ...UNICODE_RULES];
+const RULES = [EMBEDDED, GLYPH, ...TEXT_RULES];
 const UNKNOWN = Symbol("unknown");
 const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
 const MAX_DEPTH = 32;
@@ -545,7 +558,10 @@ class PdfAFontInspection {
         ? resolvePdfAObject(this.xref, value.getRaw("BaseEncoding"))
         : value;
     // A broken mapping must not erase a proven violation in the dictionary.
-    const evidence = {};
+    const evidence = {
+      hasEncoding:
+        value === UNREADABLE_PDF_A_OBJECT ? undefined : !absent(value),
+    };
     if (base === UNREADABLE_PDF_A_OBJECT) {
       return { mapping: null, evidence };
     }
@@ -759,7 +775,112 @@ class PdfAFontInspection {
     return { map: result.map, needsExplicitMap };
   }
 
-  async fontInfo(font) {
+  checkCidEncoding(encoding, cidSystem, encodingMap, path) {
+    const named = encoding instanceof Name;
+    if (
+      !named &&
+      !(encoding instanceof BaseStream && encoding.dict instanceof Dict)
+    ) {
+      this.unknown(
+        path,
+        "The Type 0 Encoding could not be resolved.",
+        CID_RULES
+      );
+      return;
+    }
+
+    // Compare the actual dictionaries, independently of inherited mappings
+    // and of the renderer's ability to recover text from a nonstandard name.
+    const system = named
+      ? predefinedCidSystem(encoding.name)
+      : this.cidSystemInfo(encoding.dict);
+    const status =
+      isName(encoding, "Identity-H") || isName(encoding, "Identity-V")
+        ? "pass"
+        : checkCidSystemInfo(cidSystem, system);
+    this.note(
+      CID_SYSTEM,
+      status,
+      path,
+      {
+        pass: "The Type 0 Encoding and descendant CID collection are compatible.",
+        fail: "The Type 0 Encoding or CIDFont lacks matching CIDSystemInfo or has an incompatible supplement.",
+        unknown: "The Type 0 CIDSystemInfo entries could not be compared.",
+      }[status]
+    );
+    if (named) {
+      this.note(
+        CMAP_EMBEDDED,
+        system ? "pass" : "fail",
+        path,
+        system
+          ? "The Type 0 Encoding names a predefined CMap."
+          : "The Type 0 Encoding names a non-predefined CMap without embedding it."
+      );
+      return;
+    }
+
+    const { dict } = encoding;
+    const external = this.field(dict, "F");
+    const verified =
+      absent(external) &&
+      encodingMap?.name &&
+      isName(this.field(dict, "CMapName"), encodingMap.name) &&
+      isName(this.field(dict, "Type"), "CMap");
+    if (typeof external === "string" || external instanceof Dict) {
+      this.note(
+        CMAP_EMBEDDED,
+        "fail",
+        path,
+        "The Encoding CMap uses an external file."
+      );
+    } else if (verified) {
+      this.note(
+        CMAP_EMBEDDED,
+        "pass",
+        path,
+        "The Encoding CMap is embedded in the PDF."
+      );
+    } else {
+      this.unknown(path, "The embedded Encoding CMap could not be verified.", [
+        CMAP_EMBEDDED,
+      ]);
+    }
+
+    // Only the Encoding CMap's UseCMap is relevant here. A ToUnicode map
+    // can separately inherit mappings without being a font Encoding.
+    const parent = this.field(dict, "UseCMap");
+    if (absent(parent) && encodingMap) {
+      return;
+    }
+    const name =
+      parent instanceof BaseStream && parent.dict instanceof Dict
+        ? this.field(parent.dict, "CMapName")
+        : parent;
+    if (name instanceof Name && !predefinedCidSystem(name.name)) {
+      this.note(
+        CMAP_REFERENCE,
+        "fail",
+        path,
+        "The Encoding CMap references a non-predefined base CMap."
+      );
+    } else if (parent instanceof Name && encodingMap) {
+      this.note(
+        CMAP_REFERENCE,
+        "pass",
+        path,
+        "The Encoding CMap references a predefined base CMap."
+      );
+    } else {
+      // An arbitrary parent stream bearing a predefined name need not be
+      // equivalent to that predefined CMap.
+      this.unknown(path, "The Encoding CMap's base could not be verified.", [
+        CMAP_REFERENCE,
+      ]);
+    }
+  }
+
+  async fontInfo(font, path) {
     const type = this.field(font, "Subtype");
     const composite = isName(type, "Type0");
     const simple = type instanceof Name && SIMPLE_FONT_TYPES.has(type.name);
@@ -797,6 +918,7 @@ class PdfAFontInspection {
         encodingSystem = result?.cidSystem ?? null;
         cidDeclarationUnverified = result?.cidDeclarationUnverified ?? false;
       }
+      this.checkCidEncoding(encoding, cidSystem, encodingMap, path);
       const namedOrdering = encodingMap?.ordering;
       cidSystemConflict =
         encodingSystem === UNKNOWN ||
@@ -856,12 +978,13 @@ class PdfAFontInspection {
     const descriptor =
       isName(type, "TrueType") && this.field(font, "FontDescriptor");
     const flags = descriptor instanceof Dict && this.field(descriptor, "Flags");
-    const category =
-      Number.isInteger(flags) && flags >= 0 && flags <= 0xffffffff
-        ? flags & (FontFlags.Symbolic | FontFlags.Nonsymbolic)
-        : 0;
-    const nonSymbolic = category === FontFlags.Nonsymbolic;
-    const symbolic = category === FontFlags.Symbolic;
+    // ISO 32000-1, 9.6.6.4 selects the mapping by the Symbolic bit.
+    // Neither an unset Nonsymbolic bit nor a conflicting one overrides it.
+    // A missing or unreadable Flags entry is different from the number 0.
+    const flagsKnown =
+      Number.isInteger(flags) && flags >= 0 && flags <= 0xffffffff;
+    const symbolic = flagsKnown && !!(flags & FontFlags.Symbolic);
+    const nonSymbolic = flagsKnown && !symbolic;
     const type1 = isName(type, "Type1") || isName(type, "MMType1");
     const usesNativeType1 = type1 && encodingInfo?.implicitBase;
     const usesNativeTrueType =
@@ -1009,13 +1132,34 @@ class PdfAFontInspection {
 
   async checkTrueType(info, path) {
     if (info.symbolic) {
+      if (info.trueType === undefined) {
+        const { source, status } = await this.embedded(info);
+        let cmap = null;
+        if (source) {
+          cmap = checkSymbolicTrueTypeCmap(source.bytes);
+        } else if (status !== "fail") {
+          cmap = {
+            status: "unknown",
+            detail: "The embedded symbolic TrueType program could not be read.",
+          };
+        }
+        info.trueType = {
+          encoding: checkSymbolicTrueTypeEncoding(info.encodingEvidence),
+          cmap,
+        };
+      }
+      const { encoding, cmap } = info.trueType;
+      this.note(SYMBOLIC_ENCODING, encoding.status, path, encoding.detail);
+      if (cmap) {
+        this.note(SYMBOLIC_CMAP, cmap.status, path, cmap.detail);
+      }
       return;
     }
     if (!info.nonSymbolic) {
       this.unknown(
         path,
         "The TrueType font flags could not be resolved unambiguously.",
-        [TTF_ENCODING]
+        TTF_RULES
       );
       return;
     }
@@ -1404,8 +1548,7 @@ class PdfAFontInspection {
 
   async show(strings, state, path, depth) {
     const { font, mode } = state;
-    const relevant =
-      mode === 3 ? [TTF_ENCODING, NOTDEF, ...UNICODE_RULES] : RULES;
+    const relevant = mode === 3 ? TEXT_RULES : RULES;
     if (!(font instanceof Dict)) {
       this.unknown(
         path,
@@ -1415,7 +1558,7 @@ class PdfAFontInspection {
       return;
     }
     if (!this.fonts.has(font)) {
-      this.fonts.set(font, await this.fontInfo(font));
+      this.fonts.set(font, await this.fontInfo(font, path));
       this.counts.fonts++;
     }
     const info = this.fonts.get(font);
@@ -1426,9 +1569,11 @@ class PdfAFontInspection {
     if (isName(info.type, "TrueType")) {
       await this.checkTrueType(info, path);
     } else if (!(info.type instanceof Name)) {
-      this.unknown(path, "The font subtype could not be resolved.", [
-        TTF_ENCODING,
-      ]);
+      this.unknown(
+        path,
+        "The font subtype could not be resolved.",
+        ENCODING_RULES
+      );
     }
     let program = null;
     if (mode === UNKNOWN) {
