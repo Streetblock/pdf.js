@@ -108,6 +108,13 @@ It maps the findings to `PDF-SOFT-MASK`, `PDF-JPX-ALPHA` and `PDF-JPX-CODESTREAM
 with their PDF locations. The checks run directly inside the same worker.
 The public inspection messages and version 1 evidence format are unchanged.
 
+For TrueType fonts the package reads the original sfnt directory, glyph
+offsets, cmap subtables and post names. The PDF.js adapter supplies the
+standard Macintosh glyph order, applies the PDF encoding and Adobe glyph
+list, and decides when to use a name-based fallback. Symbolic glyph IDs
+do not establish a Unicode value. The renderer's repaired font is never
+used as evidence.
+
 For Type 1 fonts the package computes contour bounds, checks counter groups
 and proves stack effects for supported OtherSubrs. The reader retains font
 decryption, name resolution, operator shadowing checks, CharString execution
