@@ -42,7 +42,7 @@ import {
   readPdfANamedEncodingCMap,
 } from "./pdfa_encoding_inspection.js";
 import {
-  readPdfASymbolicTrueType,
+  readPdfANativeTrueType,
   readPdfATrueType,
   sfntSignature,
   trueTypeGlyphCount,
@@ -1212,14 +1212,7 @@ class PdfAFontInspection {
     }
     const { bytes, format, length1, length2, length3 } = source;
     if (info.symbolic) {
-      const cmap = readPdfASymbolicTrueType(bytes);
-      if (!cmap) {
-        return null;
-      }
-      return code => {
-        const gid = cmap.glyphIndex(code);
-        return gid === null ? null : { present: gid !== 0, notdef: gid === 0 };
-      };
+      return readPdfANativeTrueType(bytes);
     }
     if (format !== "Type1") {
       return null;
@@ -1735,13 +1728,16 @@ class PdfAFontInspection {
             }[glyph.outline]
           );
         } else if (visible && glyph?.present !== undefined) {
+          const missing = glyph.missingMapping
+            ? "The original TrueType font has neither a Microsoft Symbol (3, 0) nor a Macintosh Roman (1, 0) cmap for the shown character."
+            : "The original embedded font program does not define a usable glyph for the shown character.";
           this.note(
             GLYPH,
             glyph.present ? "pass" : "fail",
             path,
             glyph.present
               ? "The original embedded font program defines the selected glyph."
-              : "The original embedded font program does not define a usable glyph for the shown character."
+              : missing
           );
         } else if (program?.status === "pass") {
           this.unknown(

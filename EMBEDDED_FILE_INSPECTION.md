@@ -123,6 +123,13 @@ valid Unicode destination exists for a missing glyph. Rendering mode 3
 exempts glyph presence, but the encoding rule still applies. An unsupported
 mapping leaves the affected check open.
 
+For symbolic fonts and fonts without a PDF Encoding, a verified absence
+of both Microsoft Symbol (3, 0) and Macintosh Roman (1, 0) mappings fails
+visible glyph coverage. It does not establish a selection of GID 0.
+For explicitly named glyphs without a scalar Adobe mapping, an exact
+original post name can establish coverage independently of encoding
+validity. The adapter does not guess Unicode from suffixes or aliases.
+
 The Symbolic bit selects the lookup path for a resolved Flags integer.
 Zero and contradictory flags still select a path. Missing or unreadable
 flags leave both paths open. Rules `6.2.11.6-3` and `6.2.11.6-4` check

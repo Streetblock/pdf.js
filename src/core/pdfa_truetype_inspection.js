@@ -14,13 +14,13 @@
  */
 
 import { getGlyphsUnicode, isAdobeGlyphName } from "./glyphlist.js";
-import { MacRomanEncoding, StandardEncoding } from "./encodings.js";
 import {
-  readSymbolicTrueType as readPdfASymbolicTrueType,
+  inspectNativeTrueType,
   readTrueTypeMapping,
   sfntSignature,
   trueTypeGlyphCount,
 } from "../../packages/pdfa-validator/index.js";
+import { MacRomanEncoding, StandardEncoding } from "./encodings.js";
 import { MacStandardGlyphOrdering } from "./fonts_utils.js";
 
 // ISO 32000-1, Table 115: these Macintosh Roman glyph names differ from
@@ -47,12 +47,46 @@ for (const [code, name] of [
   macGlyphNames[code] = name;
 }
 
+// Symbolic fonts and fonts with no Encoding use the original byte mapping.
+// A missing native cmap proves missing coverage, but cannot select .notdef.
+function readPdfANativeTrueType(bytes) {
+  const mapping = inspectNativeTrueType(bytes);
+  if (!mapping) {
+    return null;
+  }
+  if (mapping.status === "missing") {
+    const missing = {
+      present: false,
+      missingMapping: true,
+      unicodeStatus: "unknown",
+    };
+    return () => missing;
+  }
+  return code => {
+    const gid = mapping.glyphIndex(code);
+    if (gid === null) {
+      return mapping.isGlyphIndexOutOfRange(code)
+        ? { present: false, unicodeStatus: "unknown" }
+        : null;
+    }
+    let unicodeStatus = "unknown";
+    if (mapping.usesMac) {
+      unicodeStatus =
+        gid && isAdobeGlyphName(macGlyphNames[code]) ? "pass" : "fail";
+    }
+    return { present: gid !== 0, notdef: gid === 0, unicodeStatus };
+  };
+}
+
 // A ToUnicode destination and a declared glyph name can establish text
 // semantics even when the font does not define the selected glyph. Keep
 // both results separate and look only at the original program.
 function readPdfATrueType(bytes, { names, nativeEncoding, implicitBase }) {
+  if (nativeEncoding) {
+    const lookup = readPdfANativeTrueType(bytes);
+    return lookup ? { lookup } : null;
+  }
   const mapping = readTrueTypeMapping(bytes, {
-    nativeEncoding,
     standardGlyphNames: MacStandardGlyphOrdering,
   });
   if (!mapping) {
@@ -62,25 +96,20 @@ function readPdfATrueType(bytes, { names, nativeEncoding, implicitBase }) {
   const unknown = { unicodeStatus: "unknown" };
   const outside = { present: false, unicodeStatus: "unknown" };
   function resolve(code) {
-    if (nativeEncoding) {
-      const gid = mapping.glyphIndex(code);
-      if (gid === null) {
-        return mapping.isGlyphIndexOutOfRange(code) ? outside : unknown;
-      }
-      return {
-        present: gid !== 0,
-        unicodeStatus:
-          gid && isAdobeGlyphName(macGlyphNames[code]) ? "pass" : "fail",
-      };
-    }
     const name = names[code] || (implicitBase && StandardEncoding[code]);
-    if (!name || name === ".notdef" || !isAdobeGlyphName(name)) {
+    if (!name || name === ".notdef") {
       return { unicodeStatus: "fail" };
     }
-    const unicode = glyphsUnicode[name];
+    const adobeName = isAdobeGlyphName(name);
+    const unicode = adobeName ? glyphsUnicode[name] : undefined;
     if (unicode === undefined) {
-      // A sequence is not a scalar cmap key.
-      return unknown;
+      // Private names and Adobe sequences have no scalar Unicode cmap key.
+      // Never strip suffixes or synthesize a Unicode value from the name.
+      const gid = mapping.postGlyphIndex(name);
+      return {
+        present: gid === null ? undefined : gid !== 0,
+        unicodeStatus: adobeName ? "unknown" : "fail",
+      };
     }
     const charCode = mapping.usesMac ? macGlyphNames.indexOf(name) : unicode;
     let gid =
@@ -110,7 +139,7 @@ function readPdfATrueType(bytes, { names, nativeEncoding, implicitBase }) {
 }
 
 export {
-  readPdfASymbolicTrueType,
+  readPdfANativeTrueType,
   readPdfATrueType,
   sfntSignature,
   trueTypeGlyphCount,
