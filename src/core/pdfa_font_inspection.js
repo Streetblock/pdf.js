@@ -1212,7 +1212,7 @@ class PdfAFontInspection {
     }
     const { bytes, format, length1, length2, length3 } = source;
     if (info.symbolic) {
-      return readPdfANativeTrueType(bytes);
+      return readPdfANativeTrueType(bytes, { symbolic: true });
     }
     if (format !== "Type1") {
       return null;

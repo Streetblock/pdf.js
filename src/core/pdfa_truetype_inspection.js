@@ -49,7 +49,7 @@ for (const [code, name] of [
 
 // Symbolic fonts and fonts with no Encoding use the original byte mapping.
 // A missing native cmap proves missing coverage, but cannot select .notdef.
-function readPdfANativeTrueType(bytes) {
+function readPdfANativeTrueType(bytes, { symbolic }) {
   const mapping = inspectNativeTrueType(bytes);
   if (!mapping) {
     return null;
@@ -58,14 +58,17 @@ function readPdfANativeTrueType(bytes) {
     const missing = {
       present: false,
       missingMapping: true,
-      unicodeStatus: "unknown",
+      // Only used when there is no explicit ToUnicode destination.
+      unicodeStatus: "fail",
     };
     return () => missing;
   }
   return code => {
     const gid = mapping.glyphIndex(code);
     if (gid === null) {
-      return mapping.isGlyphIndexOutOfRange(code)
+      // Keep malformed symbolic mappings inconclusive. An out-of-range
+      // result from a reconstructed symbol page is not a verified GID.
+      return !symbolic && mapping.isGlyphIndexOutOfRange(code)
         ? { present: false, unicodeStatus: "unknown" }
         : null;
     }
@@ -83,7 +86,7 @@ function readPdfANativeTrueType(bytes) {
 // both results separate and look only at the original program.
 function readPdfATrueType(bytes, { names, nativeEncoding, implicitBase }) {
   if (nativeEncoding) {
-    const lookup = readPdfANativeTrueType(bytes);
+    const lookup = readPdfANativeTrueType(bytes, { symbolic: false });
     return lookup ? { lookup } : null;
   }
   const mapping = readTrueTypeMapping(bytes, {
