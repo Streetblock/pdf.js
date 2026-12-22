@@ -1410,7 +1410,31 @@ class PdfAFontInspection {
     const sourceCid = info.identity ? code : cid;
     const cidValue =
       sourceCid !== undefined ? cidUnicode?.(sourceCid) : undefined;
+    // A native byte-to-GID lookup is independent of text extraction. A
+    // named /StandardEncoding is not the implicit table used to complete
+    // a TrueType Encoding dictionary. A usable Differences name still wins.
+    let missingDetail;
+    if (nonSymbolic && encodingInfo) {
+      if (name === ".notdef") {
+        missingDetail =
+          "The selected .notdef name provides no Unicode mapping. It does not specify U+0000.";
+      } else if (encodingInfo.nativeEncoding) {
+        missingDetail =
+          "No PDF Encoding or ToUnicode mapping was supplied. A native TrueType glyph index cannot establish Unicode.";
+      } else if (!declared && encodingInfo.baseName === "StandardEncoding") {
+        missingDetail =
+          "An explicit StandardEncoding is not a supported Unicode mapping for this TrueType character.";
+      } else if (
+        !declared &&
+        encodingInfo.implicitBase &&
+        info.program?.status === "fail"
+      ) {
+        missingDetail =
+          "The font has no embedded program, explicit base encoding or character name for this code.";
+      }
+    }
     const missing =
+      missingDetail ||
       symbolic ||
       unicode.needsExplicitMap ||
       (cidUnicode && cidUnicodeComplete && cidValue === undefined) ||
@@ -1435,14 +1459,10 @@ class PdfAFontInspection {
         "The used code has no explicit ToUnicode value to check."
       );
     } else if (missing) {
-      this.note(
-        UNICODE,
-        "fail",
-        path,
-        symbolic
-          ? `Used symbolic TrueType code <${code.toString(16).padStart(2, "0")}> is missing its required ToUnicode mapping.`
-          : `Used source code <${code.toString(16).padStart(length * 2, "0")}> has no usable Unicode mapping.`
-      );
+      const detail = symbolic
+        ? `Used symbolic TrueType code <${code.toString(16).padStart(2, "0")}> is missing its required ToUnicode mapping.`
+        : `Used source code <${code.toString(16).padStart(length * 2, "0")}> has no usable Unicode mapping.`;
+      this.note(UNICODE, "fail", path, missingDetail ?? detail);
       this.note(
         UNICODE_VALUE,
         "pass",

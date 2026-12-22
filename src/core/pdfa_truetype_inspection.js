@@ -48,19 +48,15 @@ for (const [code, name] of [
 }
 
 // Symbolic fonts and fonts with no Encoding use the original byte mapping.
-// A missing native cmap proves missing coverage, but cannot select .notdef.
+// ISO 32000-1, 9.6.6.4 selects glyphs here. A native Mac cmap is not the
+// PDF MacRomanEncoding entry required for text extraction under 9.10.2.
 function readPdfANativeTrueType(bytes, { symbolic }) {
   const mapping = inspectNativeTrueType(bytes);
   if (!mapping) {
     return null;
   }
   if (mapping.status === "missing") {
-    const missing = {
-      present: false,
-      missingMapping: true,
-      // Only used when there is no explicit ToUnicode destination.
-      unicodeStatus: "fail",
-    };
+    const missing = { present: false, missingMapping: true };
     return () => missing;
   }
   return code => {
@@ -69,15 +65,10 @@ function readPdfANativeTrueType(bytes, { symbolic }) {
       // Keep malformed symbolic mappings inconclusive. An out-of-range
       // result from a reconstructed symbol page is not a verified GID.
       return !symbolic && mapping.isGlyphIndexOutOfRange(code)
-        ? { present: false, unicodeStatus: "unknown" }
+        ? { present: false }
         : null;
     }
-    let unicodeStatus = "unknown";
-    if (mapping.usesMac) {
-      unicodeStatus =
-        gid && isAdobeGlyphName(macGlyphNames[code]) ? "pass" : "fail";
-    }
-    return { present: gid !== 0, notdef: gid === 0, unicodeStatus };
+    return { present: gid !== 0, notdef: gid === 0 };
   };
 }
 

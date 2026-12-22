@@ -130,6 +130,14 @@ For explicitly named glyphs without a scalar Adobe mapping, an exact
 original post name can establish coverage independently of encoding
 validity. The adapter does not guess Unicode from suffixes or aliases.
 
+For PDF/A-3a and 3u, native glyph selection (ISO 32000-1, 9.6.6.4)
+is separate from text extraction (9.10.2). Neither a native Macintosh
+glyph index nor an explicit /StandardEncoding supplies a Unicode value.
+An explicit ToUnicode destination takes precedence even for invisible
+text. A selected .notdef still fails 6.2.11.8-1 independently. The
+reserved name alone does not encode U+0000. Only an actual destination
+can establish a forbidden ToUnicode value under 6.2.11.7.2-2.
+
 The Symbolic bit selects the lookup path for a resolved Flags integer.
 Zero and contradictory flags still select a path. Missing or unreadable
 flags leave both paths open. Rules `6.2.11.6-3` and `6.2.11.6-4` check
