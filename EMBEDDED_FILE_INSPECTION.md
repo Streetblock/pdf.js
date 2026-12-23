@@ -159,10 +159,17 @@ integer range checked separately by `6.1.13-1`.
 glyph names in embedded simple fonts, including unused fonts and
 unencoded glyphs. It checks Type 1 CharStrings, name-keyed CFF charsets
 (including OpenType), TrueType post names and Type 3 CharProcs. A
-descriptor without an embedded program is outside this check. CID-based
-selection, missing names, conflicting Unicode mappings, unreadable data
-and exhausted inspection budgets leave the finding open. A proven
-mismatch takes precedence. Text extraction and glyph selection are unchanged.
+descriptor without an embedded program is outside this check. Missing names
+in simple fonts, conflicting Unicode mappings, unreadable data and exhausted
+inspection budgets leave the finding open. A proven mismatch takes precedence.
+
+For CIDFontType2, the worker supplies the descendant's CIDSystemInfo,
+explicit CIDToGIDMap, optional CIDSet and original sfnt to the validator.
+A documented Adobe ideograph with a unique, nonzero GID and a readable
+simple outline proves Symbolic even if no page uses that CID. Identity-H/V
+does not identify the collection. Adobe-Identity, CIDFontType0, composite
+outlines alone and evidence limited to text or Latin CIDs remain open.
+This check does not change glyph selection or text extraction.
 
 The Symbolic bit still selects the TrueType lookup path for a resolved
 Flags integer, even if the pair fails its own check. Missing or unreadable

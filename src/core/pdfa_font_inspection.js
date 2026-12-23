@@ -20,6 +20,7 @@ import {
 } from "./pdfa_unicode_inspection.js";
 import {
   checkCidSystemInfo,
+  checkCidTrueTypeRepertoire,
   checkFontRepertoire,
   checkSymbolicTrueTypeCmap,
   checkSymbolicTrueTypeEncoding,
@@ -28,6 +29,7 @@ import {
   predefinedCidSystem,
   readTrueTypeMapping,
   readTrueTypeRepertoire,
+  supportsCidRepertoire,
 } from "../../packages/pdfa-validator/index.js";
 import {
   CIRCULAR_REF,
@@ -1154,7 +1156,8 @@ class PdfAFontInspection {
                 if (
                   (info.usesNativeType1 ||
                     info.nonSymbolic ||
-                    info.inspectSimpleGlyphs) &&
+                    info.inspectSimpleGlyphs ||
+                    info.inspectRepertoire) &&
                   this.usesSupportedFilter(stream)
                 ) {
                   const format =
@@ -1209,7 +1212,7 @@ class PdfAFontInspection {
       return null;
     }
     const { source } = await this.embedded(
-      { target: font, inspectSimpleGlyphs: true },
+      { target: font, inspectRepertoire: true },
       budget
     );
     if (!source) {
@@ -1227,6 +1230,50 @@ class PdfAFontInspection {
       return names && [...names];
     }
     return readPdfACffProgram(bytes, format)?.glyphs ?? null;
+  }
+
+  async cidRepertoire(font, descriptor, flags, budget) {
+    const system = this.cidSystemInfo(font);
+    const input = { flags, system };
+    if (
+      isName(this.field(font, "Subtype"), "CIDFontType2") &&
+      supportsCidRepertoire(system)
+    ) {
+      const readMapping = async stream => {
+        if (
+          !(stream instanceof BaseStream) ||
+          !this.usesSupportedFilter(stream)
+        ) {
+          return null;
+        }
+        const bytes = await this.bytes(stream, budget);
+        if (!bytes || bytes.length > budget.parseBytes) {
+          return null;
+        }
+        budget.parseBytes -= bytes.length;
+        return bytes;
+      };
+      // ISO 32000-1, 9.7.4.2 requires an explicit mapping for embedded
+      // Type 2 descendants. Read the descendant's ROS, even for Identity-H/V.
+      const mapping = this.field(font, "CIDToGIDMap");
+      input.cidToGid = isName(mapping, "Identity")
+        ? "Identity"
+        : await readMapping(mapping);
+      const set = this.field(descriptor, "CIDSet");
+      if (!absent(set)) {
+        input.cidSet = await readMapping(set);
+      }
+      // An absent set is optional. A supplied but unreadable one cannot
+      // establish membership, even if the mapping alone looks plausible.
+      if (input.cidToGid && (absent(set) || input.cidSet)) {
+        const { source } = await this.embedded(
+          { target: font, inspectRepertoire: true },
+          budget
+        );
+        input.bytes = source?.bytes;
+      }
+    }
+    return checkCidTrueTypeRepertoire(input);
   }
 
   async checkRepertoires({ descriptors, incomplete }) {
@@ -1279,21 +1326,18 @@ class PdfAFontInspection {
         if (!embedded && !type3) {
           continue;
         }
+        let result;
         if (
           isName(subtype, "CIDFontType0") ||
           isName(subtype, "CIDFontType2")
         ) {
-          this.note(
-            REPERTOIRE,
-            "unknown",
-            location,
-            "CID-based glyph selection does not establish a complete named repertoire."
-          );
-          continue;
+          result = await this.cidRepertoire(font, descriptor, flags, budget);
+        } else {
+          const names =
+            type3 && embedded ? null : await this.repertoire(font, budget);
+          result = checkFontRepertoire(flags, names);
         }
-        const names =
-          type3 && embedded ? null : await this.repertoire(font, budget);
-        const { status, detail } = checkFontRepertoire(flags, names);
+        const { status, detail } = result;
         this.note(REPERTOIRE, status, location, detail);
         if (status === "fail") {
           return;
