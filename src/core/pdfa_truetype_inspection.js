@@ -90,7 +90,7 @@ function readPdfATrueType(bytes, { names, nativeEncoding, implicitBase }) {
   const unknown = { unicodeStatus: "unknown" };
   const outside = { present: false, unicodeStatus: "unknown" };
   function resolve(code) {
-    const name = names[code] || (implicitBase && StandardEncoding[code]);
+    const name = names[code] ?? (implicitBase && StandardEncoding[code]);
     if (!name || name === ".notdef") {
       return { unicodeStatus: "fail" };
     }

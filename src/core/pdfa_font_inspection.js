@@ -36,6 +36,13 @@ import {
   Name,
   Ref,
 } from "./primitives.js";
+import {
+  getEncoding,
+  StandardEncoding,
+  SymbolSetEncoding,
+  WinAnsiEncoding,
+} from "./encodings.js";
+import { getGlyphsUnicode, isAdobeGlyphName } from "./glyphlist.js";
 import { Lexer, Parser } from "./parser.js";
 import {
   readPdfAEncodingCMap,
@@ -60,10 +67,8 @@ import { decryptType1CharString } from "./type1_parser.js";
 import { EvaluatorPreprocessor } from "./evaluator.js";
 import { FlateStream } from "./flate_stream.js";
 import { FontFlags } from "./fonts_utils.js";
-import { getEncoding } from "./encodings.js";
 import { inspectPdfAType1CharString } from "./pdfa_type1_charstring_inspection.js";
 import { inspectPdfAType1Seac } from "./pdfa_type1_seac_inspection.js";
-import { isAdobeGlyphName } from "./glyphlist.js";
 import { MissingDataException } from "./core_utils.js";
 import { readFlate } from "./pdfa_xref_inspection.js";
 import { Stream } from "./stream.js";
@@ -104,6 +109,15 @@ const UNICODE_ENCODINGS = new Set([
   "MacExpertEncoding",
   "WinAnsiEncoding",
 ]);
+// ISO 32000-1, 9.10.2: these tables together cover D.2 and D.5.
+// MacRomanEncoding would also include /apple, a Mac OS addition (Table 115).
+const ANNEX_D_NAMES = new Set([
+  ...StandardEncoding,
+  ...WinAnsiEncoding,
+  ...SymbolSetEncoding,
+]);
+ANNEX_D_NAMES.delete("");
+
 function absent(value) {
   return value === null || value === undefined;
 }
@@ -579,6 +593,7 @@ class PdfAFontInspection {
       dictionary,
       nativeEncoding,
       implicitBase: absent(base) && (dictionary || nativeEncoding),
+      standardDifferences: true,
       baseName,
     };
     const differences = dictionary
@@ -596,11 +611,16 @@ class PdfAFontInspection {
       return { mapping: null, evidence };
     }
     let code = -1;
+    let expectingName = false;
     let complete = true;
     let placeholder = false;
     for (const raw of differences) {
       const entry = this.resolve(raw);
       if (Number.isInteger(entry) && entry >= 0 && entry <= 255) {
+        if (expectingName) {
+          mapping.standardDifferences = false;
+        }
+        expectingName = true;
         code = entry;
         continue;
       }
@@ -608,6 +628,10 @@ class PdfAFontInspection {
         complete = false;
         code = -1;
         continue;
+      }
+      expectingName = false;
+      if (differencesByCode.has(code) || !ANNEX_D_NAMES.has(entry.name)) {
+        mapping.standardDifferences = false;
       }
       // Check even superseded names. A reserved .notdef placeholder is
       // inconclusive here. Rule 6.2.11.8-1 checks its actual selection.
@@ -622,6 +646,9 @@ class PdfAFontInspection {
       }
       differencesByCode.add(code);
       names[code++] = entry.name;
+    }
+    if (expectingName) {
+      mapping.standardDifferences = false;
     }
     if (complete && !placeholder) {
       evidence.allNamesInGlyphList ??= true;
@@ -1009,6 +1036,12 @@ class PdfAFontInspection {
       cidUnicodeComplete,
       nonSymbolic,
       symbolic,
+      standardFill:
+        nonSymbolic &&
+        !!(flags & FontFlags.Nonsymbolic) &&
+        encodingInfo?.dictionary &&
+        encodingInfo.implicitBase &&
+        encodingInfo.standardDifferences,
       usesNativeType1,
       usesNativeTrueType,
       inspectSimpleGlyphs:
@@ -1027,6 +1060,7 @@ class PdfAFontInspection {
     }
     let status = "unknown";
     let glyphCount = null;
+    let unembedded = false;
     let source = null;
     if (!(info.target instanceof Dict)) {
       return (info.program = { status, glyphCount });
@@ -1038,7 +1072,9 @@ class PdfAFontInspection {
     } else if (descriptor instanceof Dict) {
       const sources = FONT_KEYS.filter(key => !absent(descriptor.getRaw(key)));
       if (!sources.length) {
+        // Table 114 distinguishes a missing program from unreadable bytes.
         status = "fail";
+        unembedded = true;
       } else if (sources.length === 1) {
         const key = sources[0];
         const stream = this.field(descriptor, key);
@@ -1119,7 +1155,7 @@ class PdfAFontInspection {
         }
       }
     }
-    return (info.program = { status, glyphCount, source });
+    return (info.program = { status, glyphCount, source, unembedded });
   }
 
   type1Names(source) {
@@ -1407,6 +1443,19 @@ class PdfAFontInspection {
       declared &&
       (encodingInfo.predefined || glyphListApplies || nonSymbolic) &&
       isAdobeGlyphName(name);
+    // Table 114 and 9.6.6.4 fill unused slots in an Encoding dictionary.
+    // An unreadable built-in encoding cannot prove a slot is undefined.
+    // Once the name is known, 9.10.2 does not require a drawable glyph.
+    const implicitName =
+      info.standardFill &&
+      !declared &&
+      (info.program?.unembedded ||
+        nativeStatus === "pass" ||
+        nativeStatus === "fail") &&
+      StandardEncoding[code];
+    const implicitValue = implicitName
+      ? getGlyphsUnicode()[implicitName]
+      : undefined;
     const sourceCid = info.identity ? code : cid;
     const cidValue =
       sourceCid !== undefined ? cidUnicode?.(sourceCid) : undefined;
@@ -1441,12 +1490,20 @@ class PdfAFontInspection {
       nativeStatus === "fail" ||
       (declared &&
         (glyphListApplies || (encodingInfo.predefined && !nonSymbolic)));
-    if (fallback || cidValue || nativeStatus === "pass") {
+    if (
+      fallback ||
+      implicitValue !== undefined ||
+      cidValue ||
+      nativeStatus === "pass"
+    ) {
       let detail =
         "The original embedded font program establishes the Unicode mapping.";
       if (fallback) {
         detail =
           "The original font encoding maps the used code through a known glyph name.";
+      } else if (implicitValue !== undefined) {
+        const hex = implicitValue.toString(16).padStart(4, "0").toUpperCase();
+        detail = `The TrueType Encoding dictionary supplies /${implicitName} (U+${hex}) through implicit StandardEncoding.`;
       } else if (cidValue) {
         detail =
           "The original character code maps to Unicode through its Adobe CID collection.";

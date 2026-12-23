@@ -133,6 +133,12 @@ validity. The adapter does not guess Unicode from suffixes or aliases.
 For PDF/A-3a and 3u, native glyph selection (ISO 32000-1, 9.6.6.4)
 is separate from text extraction (9.10.2). Neither a native Macintosh
 glyph index nor an explicit /StandardEncoding supplies a Unicode value.
+For a non-symbolic TrueType Encoding dictionary without BaseEncoding,
+Table 114 and 9.6.6.4 allow the StandardEncoding table to supply a name
+for an undefined slot. The worker checks the Differences names against
+Annex D and resolves the filled name through the Adobe Glyph List even
+when the glyph is missing. A damaged program is not proof of an empty
+slot. A missing Encoding entry uses the separate native lookup path.
 An explicit ToUnicode destination takes precedence even for invisible
 text. A selected .notdef still fails 6.2.11.8-1 independently. The
 reserved name alone does not encode U+0000. Only an actual destination
