@@ -613,7 +613,6 @@ class PdfAFontInspection {
     let code = -1;
     let expectingName = false;
     let complete = true;
-    let placeholder = false;
     for (const raw of differences) {
       const entry = this.resolve(raw);
       if (Number.isInteger(entry) && entry >= 0 && entry <= 255) {
@@ -633,11 +632,9 @@ class PdfAFontInspection {
       if (differencesByCode.has(code) || !ANNEX_D_NAMES.has(entry.name)) {
         mapping.standardDifferences = false;
       }
-      // Check even superseded names. A reserved .notdef placeholder is
-      // inconclusive here. Rule 6.2.11.8-1 checks its actual selection.
-      if (entry.name === ".notdef") {
-        placeholder = true;
-      } else if (!isAdobeGlyphName(entry.name)) {
+      // 6.2.11.6-2 covers every declared name, including unused or
+      // superseded /.notdef entries. Only show() checks actual use.
+      if (!isAdobeGlyphName(entry.name)) {
         evidence.allNamesInGlyphList = false;
       }
       if (code < 0 || code > 255) {
@@ -650,7 +647,7 @@ class PdfAFontInspection {
     if (expectingName) {
       mapping.standardDifferences = false;
     }
-    if (complete && !placeholder) {
+    if (complete) {
       evidence.allNamesInGlyphList ??= true;
     }
     return { mapping: complete ? mapping : null, evidence };

@@ -708,6 +708,41 @@ test("XMP-only inspection keeps original bytes and skips a malformed name tree",
   }
 });
 
+test("TrueType checks every Differences name separately from .notdef use", async () => {
+  const content = "BT /F1 12 Tf 3 Tr (A) Tj ET";
+  for (const [differences, encoding, usage] of [
+    ["66 /B", "pass", "unknown"],
+    ["66 /.notdef", "fail", "unknown"],
+    ["65 /.notdef 65 /A", "fail", "unknown"],
+    ["65 /.notdef", "fail", "fail"],
+  ]) {
+    const data = fixture({
+      documentObjects: [
+        [
+          3,
+          "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Resources << /Font << /F1 9 0 R >> >> /Contents 8 0 R >>",
+        ],
+        [8, `<< /Length ${content.length} >>\nstream\n${content}\nendstream`],
+        [
+          9,
+          `<< /Type /Font /Subtype /TrueType /BaseFont /Test /FontDescriptor 10 0 R /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [${differences}] >> >>`,
+        ],
+        [10, "<< /Type /FontDescriptor /FontName /Test /Flags 32 >>"],
+      ],
+    });
+    const task = getDocument({ data, isEvalSupported: false });
+    try {
+      const doc = await task.promise;
+      const { fonts } = await doc.getPdfAFileInspection();
+      const status = id => fonts.checks.find(item => item.id === id)?.status;
+      assert.equal(status("6.2.11.6-2"), encoding, differences);
+      assert.equal(status("6.2.11.8-1"), usage, differences);
+    } finally {
+      await task.destroy();
+    }
+  }
+});
+
 test("PDF/A font evidence restores text state across page content streams", async () => {
   const stream = value =>
     `<< /Length ${value.length} >>\nstream\n${value}\nendstream`;

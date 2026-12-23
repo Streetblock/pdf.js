@@ -330,9 +330,11 @@ Used-glyph coverage includes supported simple TrueType and Type 1 fonts,
 explicitly encoded Type 3 procedures and Identity-H/V CIDFontType2 glyph
 mapping with original TrueType maxp, loca and glyf tables. A zero-length
 outline is allowed. Damaged Differences entries prevent a positive mapping
-but do not erase a known invalid base or glyph name. A reserved .notdef
-placeholder alone leaves the name check open. Using that placeholder in
-shown text is a separate failure.
+but do not erase a known invalid base or glyph name. For non-symbolic
+TrueType fonts, an explicit `/.notdef` in Differences fails 6.2.11.6-2
+even if unused or superseded. The [Adobe Glyph List](https://github.com/adobe-type-tools/agl-aglfn/blob/master/glyphlist.txt)
+does not list that name. Only an actual selection by a text-showing
+operator fails 6.2.11.8-1.
 Other glyph mappings and opaque appearance, pattern, soft-mask and
 inline-image paths stay open. Unfiltered and single-Flate streams are
 read with bounded byte and traversal budgets. This is a partial font
