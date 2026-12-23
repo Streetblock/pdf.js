@@ -59,7 +59,8 @@ class NameInspection {
     this.remaining = MAX_VISITS;
     this.objects = new Set();
     this.fonts = new Set();
-    this.descriptors = new Set();
+    this.descriptors = new Map();
+    this.inventoryError = null;
     this.resourcesSeen = new Set();
     this.patternsSeen = new Set();
     this.colorSpaces = new Set();
@@ -75,6 +76,9 @@ class NameInspection {
   }
 
   noteFlags(location, flags, unavailable = null) {
+    if (unavailable) {
+      this.inventoryError ??= { location, detail: unavailable };
+    }
     // The strongest findings may come from different descriptors.
     for (const finding of this.fontFlags) {
       const { status, detail } = unavailable
@@ -170,7 +174,7 @@ class NameInspection {
     return null;
   }
 
-  fontDescriptor(raw, path) {
+  fontDescriptor(raw, path, font = null) {
     const descriptor = this.objectDictionary(raw, path);
     if (!descriptor) {
       if (!absent(raw)) {
@@ -178,10 +182,14 @@ class NameInspection {
       }
       return;
     }
-    if (this.descriptors.has(descriptor)) {
+    const entry = this.descriptors.get(descriptor);
+    if (entry) {
+      if (font) {
+        entry.fonts.push(font);
+      }
       return;
     }
-    this.descriptors.add(descriptor);
+    this.descriptors.set(descriptor, { path, fonts: font ? [font] : [] });
     this.field(descriptor, "FontName", path, "fontNames");
     // Table 123 applies even to unused resources. Reuse this bounded
     // inventory rather than limiting the check to text-showing operators.
@@ -201,7 +209,8 @@ class NameInspection {
     this.field(font, "BaseFont", path, "fontNames");
     this.fontDescriptor(
       font.getRaw("FontDescriptor"),
-      `${path}/FontDescriptor`
+      `${path}/FontDescriptor`,
+      font
     );
     const descendants = this.resolve(
       font.getRaw("DescendantFonts"),
@@ -613,6 +622,10 @@ function inspectPdfANamesAndFontFlags(xref, trusted) {
   return {
     names: { checks: [inspection.result], counts: inspection.counts },
     fontFlags: inspection.fontFlags,
+    fontInventory: {
+      descriptors: inspection.descriptors,
+      incomplete: inspection.inventoryError,
+    },
   };
 }
 

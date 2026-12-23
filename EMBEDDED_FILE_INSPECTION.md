@@ -153,8 +153,16 @@ operator. Unavailable values and incomplete inventories remain open.
 `PDF-FONT-FLAGS-RESERVED` independently checks that positions 5,
 8–16 and 20–32 are clear. A failure identifies the set reserved positions
 and retains its own descriptor location. Bit 32 also exceeds the PDF/A
-integer range checked separately by `6.1.13-1`. The actual character
-repertoire remains outside both descriptor checks.
+integer range checked separately by `6.1.13-1`.
+
+`PDF-FONT-REPERTOIRE` compares the declared class with all original
+glyph names in embedded simple fonts, including unused fonts and
+unencoded glyphs. It checks Type 1 CharStrings, name-keyed CFF charsets
+(including OpenType), TrueType post names and Type 3 CharProcs. A
+descriptor without an embedded program is outside this check. CID-based
+selection, missing names, conflicting Unicode mappings, unreadable data
+and exhausted inspection budgets leave the finding open. A proven
+mismatch takes precedence. Text extraction and glyph selection are unchanged.
 
 The Symbolic bit still selects the TrueType lookup path for a resolved
 Flags integer, even if the pair fails its own check. Missing or unreadable

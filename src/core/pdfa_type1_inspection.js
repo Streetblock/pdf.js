@@ -1107,7 +1107,7 @@ function readCffEncoding(bytes, view, offset, glyphs, stringIndex) {
   return { names, end: at };
 }
 
-function readType1CEncoding(bytes) {
+function readType1CProgram(bytes) {
   const headerSize = bytes[2];
   if (
     bytes[0] !== 1 ||
@@ -1207,7 +1207,7 @@ function readType1CEncoding(bytes) {
   ranges.sort((first, second) => first[0] - second[0]);
   return ranges.some(([start], i) => i > 0 && start < ranges[i - 1][1])
     ? null
-    : encoding.names;
+    : { encoding: encoding.names, glyphs: charset.glyphs };
 }
 
 function openTypeCff(bytes) {
@@ -1260,17 +1260,14 @@ function openTypeCff(bytes) {
     : null;
 }
 
-function readPdfAType1Encoding(bytes, format, length1) {
+function readPdfACffProgram(bytes, format) {
   try {
-    if (format === "Type1") {
-      return readType1Header(bytes, length1)?.encoding ?? null;
-    }
     if (format === "Type1C") {
-      return readType1CEncoding(bytes);
+      return readType1CProgram(bytes);
     }
     if (format === "OpenType") {
       const cff = openTypeCff(bytes);
-      return cff && readType1CEncoding(cff);
+      return cff && readType1CProgram(cff);
     }
     return null;
   } catch (error) {
@@ -1282,4 +1279,16 @@ function readPdfAType1Encoding(bytes, format, length1) {
   }
 }
 
-export { readPdfAType1Encoding, readPdfAType1Glyphs, readPdfAType1Program };
+function readPdfAType1Encoding(bytes, format, length1) {
+  if (format === "Type1") {
+    return readType1Header(bytes, length1)?.encoding ?? null;
+  }
+  return readPdfACffProgram(bytes, format)?.encoding ?? null;
+}
+
+export {
+  readPdfACffProgram,
+  readPdfAType1Encoding,
+  readPdfAType1Glyphs,
+  readPdfAType1Program,
+};

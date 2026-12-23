@@ -20,12 +20,14 @@ import {
 } from "./pdfa_unicode_inspection.js";
 import {
   checkCidSystemInfo,
+  checkFontRepertoire,
   checkSymbolicTrueTypeCmap,
   checkSymbolicTrueTypeEncoding,
   checkTrueTypeEncoding,
   checkType1OutlineBounds,
   predefinedCidSystem,
   readTrueTypeMapping,
+  readTrueTypeRepertoire,
 } from "../../packages/pdfa-validator/index.js";
 import {
   CIRCULAR_REF,
@@ -36,6 +38,7 @@ import {
   Name,
   Ref,
 } from "./primitives.js";
+import { FontFlags, MacStandardGlyphOrdering } from "./fonts_utils.js";
 import {
   getEncoding,
   StandardEncoding,
@@ -44,6 +47,12 @@ import {
 } from "./encodings.js";
 import { getGlyphsUnicode, isAdobeGlyphName } from "./glyphlist.js";
 import { Lexer, Parser } from "./parser.js";
+import {
+  readPdfACffProgram,
+  readPdfAType1Encoding,
+  readPdfAType1Glyphs,
+  readPdfAType1Program,
+} from "./pdfa_type1_inspection.js";
 import {
   readPdfAEncodingCMap,
   readPdfANamedEncodingCMap,
@@ -55,10 +64,6 @@ import {
   trueTypeGlyphCount,
 } from "./pdfa_truetype_inspection.js";
 import {
-  readPdfAType1Encoding,
-  readPdfAType1Program,
-} from "./pdfa_type1_inspection.js";
-import {
   resolvePdfAObject,
   UNREADABLE_PDF_A_OBJECT,
 } from "./pdfa_object_inspection.js";
@@ -66,7 +71,6 @@ import { BaseStream } from "./base_stream.js";
 import { decryptType1CharString } from "./type1_parser.js";
 import { EvaluatorPreprocessor } from "./evaluator.js";
 import { FlateStream } from "./flate_stream.js";
-import { FontFlags } from "./fonts_utils.js";
 import { inspectPdfAType1CharString } from "./pdfa_type1_charstring_inspection.js";
 import { inspectPdfAType1Seac } from "./pdfa_type1_seac_inspection.js";
 import { MissingDataException } from "./core_utils.js";
@@ -78,6 +82,7 @@ const CMAP_EMBEDDED = "6.2.11.3.3-1";
 const CMAP_REFERENCE = "6.2.11.3.3-3";
 const CID_RULES = [CID_SYSTEM, CMAP_EMBEDDED, CMAP_REFERENCE];
 const EMBEDDED = "6.2.11.4.1-1";
+const REPERTOIRE = "PDF-FONT-REPERTOIRE";
 const GLYPH = "6.2.11.4.1-2";
 const TTF_ENCODING = "6.2.11.6-2";
 const SYMBOLIC_ENCODING = "6.2.11.6-3";
@@ -200,13 +205,21 @@ class PdfAFontInspection {
     ) {
       return null;
     }
-    if (budget.decoded.has(stream)) {
-      return budget.decoded.get(stream);
+    // XRef may return a new stream object for each use of the same ref.
+    const key = budget.byRef ? stream.dict.objId || stream : stream;
+    if (budget.decoded.has(key)) {
+      return budget.decoded.get(key);
     }
     let result = null;
     const limit = Math.min(MAX_BYTES, budget.remaining);
     const source = stream instanceof FlateStream ? stream.stream : stream;
     if (limit > 0 && source instanceof Stream && source.length <= MAX_BYTES) {
+      if (budget.byRef) {
+        if (source.length > budget.inputBytes) {
+          return null;
+        }
+        budget.inputBytes -= source.length;
+      }
       try {
         if (stream instanceof FlateStream) {
           if (typeof DecompressionStream === "function") {
@@ -230,7 +243,11 @@ class PdfAFontInspection {
         this.counts.streams++;
       }
     }
-    budget.decoded.set(stream, result);
+    if (!result && budget.byRef && stream instanceof FlateStream) {
+      // Inflation can hit the output limit before returning any result.
+      budget.remaining -= limit;
+    }
+    budget.decoded.set(key, result);
     return result;
   }
 
@@ -1051,7 +1068,7 @@ class PdfAFontInspection {
     };
   }
 
-  async embedded(info) {
+  async embedded(info, budget = this.streams) {
     if (info.program) {
       return info.program;
     }
@@ -1080,7 +1097,14 @@ class PdfAFontInspection {
           if (external !== UNKNOWN && !absent(external)) {
             status = "fail";
           } else {
-            const bytes = await this.bytes(stream);
+            const bytes = await this.bytes(stream, budget);
+            if (bytes && budget !== this.streams) {
+              // Shared streams still cost work on every parse.
+              if (bytes.length > budget.parseBytes) {
+                return (info.program = { status, glyphCount });
+              }
+              budget.parseBytes -= bytes.length;
+            }
             if (bytes && !bytes.length) {
               status = "fail";
             } else if (bytes) {
@@ -1161,6 +1185,121 @@ class PdfAFontInspection {
       source.names = readPdfAType1Encoding(bytes, format, length1);
     }
     return source.names;
+  }
+
+  // ISO 32000-1, 9.6.6 and 9.8.2. Read every named glyph in the original
+  // program, independently of text use, /Encoding, /CharSet and ToUnicode.
+  async repertoire(font, budget) {
+    const subtype = this.field(font, "Subtype");
+    if (isName(subtype, "Type3")) {
+      const procs = this.field(font, "CharProcs");
+      if (!(procs instanceof Dict) || procs.size > budget.glyphs) {
+        return null;
+      }
+      budget.glyphs -= procs.size;
+      for (const [, raw] of procs.getRawEntries()) {
+        if (!(this.resolve(raw) instanceof BaseStream)) {
+          return null;
+        }
+      }
+      return [...procs.getKeys()];
+    }
+    if (!(subtype instanceof Name) || !SIMPLE_FONT_TYPES.has(subtype.name)) {
+      // CID mappings select identifiers, not the standard Latin names.
+      return null;
+    }
+    const { source } = await this.embedded(
+      { target: font, inspectSimpleGlyphs: true },
+      budget
+    );
+    if (!source) {
+      return null;
+    }
+    const { bytes, format, length1, length2, length3 } = source;
+    if (isName(subtype, "TrueType")) {
+      return readTrueTypeRepertoire(bytes, {
+        standardGlyphNames: MacStandardGlyphOrdering,
+        glyphsUnicode: getGlyphsUnicode(),
+      });
+    }
+    if (format === "Type1") {
+      const names = readPdfAType1Glyphs(bytes, length1, length2, length3);
+      return names && [...names];
+    }
+    return readPdfACffProgram(bytes, format)?.glyphs ?? null;
+  }
+
+  async checkRepertoires({ descriptors, incomplete }) {
+    this.note(
+      REPERTOIRE,
+      "not-applicable",
+      "",
+      "No embedded font with a descriptor found."
+    );
+    if (incomplete) {
+      this.note(REPERTOIRE, "unknown", incomplete.location, incomplete.detail);
+    }
+    // Reuse already decoded programs after the text inspection has finished.
+    const budget = {
+      decoded: new Map(),
+      byRef: true,
+      inputBytes: TOTAL_BYTES,
+      remaining: this.streams.remaining,
+      parseBytes: TOTAL_BYTES,
+      glyphs: MAX_GLYPHS,
+    };
+    for (const [stream, value] of this.streams.decoded) {
+      budget.decoded.set(stream.dict.objId || stream, value);
+    }
+    let remaining = MAX_VISITS;
+    for (const [descriptor, { path, fonts }] of descriptors) {
+      const location = path + "/Flags";
+      const flags = this.field(descriptor, "Flags");
+      const embedded = FONT_KEYS.some(key => !absent(descriptor.getRaw(key)));
+      if (!fonts.length && embedded) {
+        this.note(
+          REPERTOIRE,
+          "unknown",
+          location,
+          "The font owning the embedded program could not be established."
+        );
+      }
+      for (const font of fonts) {
+        if (--remaining < 0) {
+          this.note(
+            REPERTOIRE,
+            "unknown",
+            location,
+            "The font inventory limit was reached."
+          );
+          return;
+        }
+        const subtype = this.field(font, "Subtype");
+        const type3 = isName(subtype, "Type3");
+        if (!embedded && !type3) {
+          continue;
+        }
+        if (
+          isName(subtype, "CIDFontType0") ||
+          isName(subtype, "CIDFontType2")
+        ) {
+          this.note(
+            REPERTOIRE,
+            "unknown",
+            location,
+            "CID-based glyph selection does not establish a complete named repertoire."
+          );
+          continue;
+        }
+        const names =
+          type3 && embedded ? null : await this.repertoire(font, budget);
+        const { status, detail } = checkFontRepertoire(flags, names);
+        this.note(REPERTOIRE, status, location, detail);
+        if (status === "fail") {
+          return;
+        }
+      }
+    }
   }
 
   async checkTrueType(info, path) {
@@ -1826,7 +1965,7 @@ class PdfAFontInspection {
 
   finish() {
     return {
-      checks: RULES.map(
+      checks: [...RULES, REPERTOIRE].map(
         id =>
           this.checks.get(id) || {
             id,
@@ -1840,13 +1979,22 @@ class PdfAFontInspection {
   }
 }
 
-async function inspectPdfAFonts(xref, trusted, usedGlyphs, fetchBuiltInCMap) {
+async function inspectPdfAFonts(
+  xref,
+  trusted,
+  usedGlyphs,
+  fetchBuiltInCMap,
+  fontInventory
+) {
   const inspection = new PdfAFontInspection(xref, usedGlyphs, fetchBuiltInCMap);
   if (!trusted || xref.encrypt) {
     inspection.unknown(
       "/Root",
       "The effective font-use graph could not be verified."
     );
+    inspection.unknown("/Root", "The font inventory could not be verified.", [
+      REPERTOIRE,
+    ]);
     return inspection.finish();
   }
   const root = inspection.field(xref.trailer, "Root");
@@ -1855,6 +2003,7 @@ async function inspectPdfAFonts(xref, trusted, usedGlyphs, fetchBuiltInCMap) {
   } else {
     inspection.unknown("/Root", "The document catalog could not be resolved.");
   }
+  await inspection.checkRepertoires(fontInventory);
   return inspection.finish();
 }
 

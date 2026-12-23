@@ -1181,7 +1181,7 @@ class PDFDocument {
       pdfXRef: trusted ? this.xref : null,
     });
     const document = inspectPdfADocument(this.xref, trusted);
-    const { names, fontFlags } = inspectPdfANamesAndFontFlags(
+    const { names, fontFlags, fontInventory } = inspectPdfANamesAndFontFlags(
       this.xref,
       trusted
     );
@@ -1193,8 +1193,12 @@ class PDFDocument {
       options: this.pdfManager.evaluatorOptions,
       handler,
     };
-    const fonts = await inspectPdfAFonts(this.xref, trusted, usedGlyphs, name =>
-      fetchBuiltInCMap(name, cmaps)
+    const fonts = await inspectPdfAFonts(
+      this.xref,
+      trusted,
+      usedGlyphs,
+      name => fetchBuiltInCMap(name, cmaps),
+      fontInventory
     );
     fonts.checks.push(...fontFlags);
     const { colors, transparency, usedForms, resourceDefaults } =

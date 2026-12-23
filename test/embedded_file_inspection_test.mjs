@@ -854,6 +854,111 @@ test("Reserved flags are independent of the symbol pair on each descriptor", asy
   }
 });
 
+test("Font repertoire uses every CharProc including unused fonts and glyphs", async () => {
+  const descriptor = flags =>
+    `<< /Type /FontDescriptor /FontName /Example /Flags ${flags} >>`;
+  const font = (flags, extra = "") =>
+    `<< /Type /Font /Subtype /Type3 /FontDescriptor ${descriptor(flags)} /CharProcs << /A 11 0 R ${extra} >> >>`;
+  const procedure = "<< /Length 6 >>\nstream\n0 0 d0\nendstream";
+  for (const [options, expected] of [
+    [{}, "not-applicable"],
+    [{ recovery: true }, "unknown"],
+    [{ documentObjects: [[8, descriptor(32)]] }, "not-applicable"],
+    [
+      {
+        documentObjects: [
+          [8, font(32)],
+          [11, procedure],
+        ],
+      },
+      "pass",
+    ],
+    [
+      {
+        documentObjects: [
+          [8, font(4)],
+          [11, procedure],
+        ],
+      },
+      "fail",
+    ],
+    [
+      {
+        documentObjects: [
+          [8, font(4, "/Omega 11 0 R")],
+          [11, procedure],
+        ],
+      },
+      "pass",
+    ],
+    [
+      {
+        documentObjects: [
+          [8, font(36)],
+          [11, procedure],
+        ],
+      },
+      "unknown",
+    ],
+    [
+      {
+        documentObjects: [
+          [8, font(32, "/Omega 89 0 R")],
+          [11, procedure],
+        ],
+      },
+      "unknown",
+    ],
+    [
+      {
+        documentObjects: [
+          [8, font(32)],
+          [9, font(4, "/Aacute 89 0 R")],
+          [11, procedure],
+        ],
+      },
+      "unknown",
+    ],
+    [
+      {
+        documentObjects: [
+          [8, font(4, "/Omega 89 0 R")],
+          [9, font(32, "/Omega 11 0 R")],
+          [11, procedure],
+        ],
+      },
+      "fail",
+    ],
+    [
+      {
+        documentObjects: [
+          [8, "<< /Type /FontDescriptor /Flags 32 /FontFile2 11 0 R >>"],
+          [11, procedure],
+        ],
+      },
+      "unknown",
+    ],
+  ]) {
+    const task = getDocument({
+      data: fixture(options),
+      isEvalSupported: false,
+    });
+    try {
+      const { fonts } = await (await task.promise).getPdfAFileInspection();
+      const finding = fonts.checks.find(
+        item => item.id === "PDF-FONT-REPERTOIRE"
+      );
+      assert.equal(finding?.status, expected, JSON.stringify(options));
+      if (expected === "fail") {
+        assert.match(finding.location, /\/FontDescriptor\/Flags$/);
+        assert.match(finding.detail, /Annex D\.2/);
+      }
+    } finally {
+      await task.destroy();
+    }
+  }
+});
+
 test("TrueType checks every Differences name separately from .notdef use", async () => {
   const content = "BT /F1 12 Tf 3 Tr (A) Tj ET";
   for (const [differences, encoding, usage] of [
