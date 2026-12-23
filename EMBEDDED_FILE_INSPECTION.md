@@ -144,8 +144,16 @@ text. A selected .notdef still fails 6.2.11.8-1 independently. The
 reserved name alone does not encode U+0000. Only an actual destination
 can establish a forbidden ToUnicode value under 6.2.11.7.2-2.
 
-The Symbolic bit selects the lookup path for a resolved Flags integer.
-Zero and contradictory flags still select a path. Missing or unreadable
+The worker checks the Symbolic and Nonsymbolic bits independently of
+glyph selection. `PDF-FONT-FLAGS` requires exactly one of bits 3 and 6
+(ISO 32000-1, 9.8.2, Table 123). The bounded PDF name walk also visits
+font descriptors for CIDFonts and unused resources. It passes the resolved
+value to the validator, including for fonts never selected by a text
+operator. Unavailable values and incomplete inventories remain open.
+This check covers the bit pair only, not the actual repertoire or reserved bits.
+
+The Symbolic bit still selects the TrueType lookup path for a resolved
+Flags integer, even if the pair fails its own check. Missing or unreadable
 flags leave both paths open. Rules `6.2.11.6-3` and `6.2.11.6-4` check
 the PDF encoding and the original symbolic cmap directory separately.
 An index beyond the original glyph array proves missing glyph coverage

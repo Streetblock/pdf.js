@@ -74,7 +74,7 @@ import { inspectPdfAEmbeddedFiles } from "./pdfa_embedded_file_inspection.js";
 import { inspectPdfAFonts } from "./pdfa_font_inspection.js";
 import { inspectPdfAGraphics } from "./pdfa_color_inspection.js";
 import { inspectPdfAMetadata } from "./pdfa_object_inspection.js";
-import { inspectPdfANames } from "./pdfa_name_inspection.js";
+import { inspectPdfANamesAndFontFlags } from "./pdfa_name_inspection.js";
 import { inspectPdfAXRef } from "./pdfa_xref_inspection.js";
 import { Intersector } from "./intersector.js";
 import { Linearization } from "./parser.js";
@@ -1181,7 +1181,10 @@ class PDFDocument {
       pdfXRef: trusted ? this.xref : null,
     });
     const document = inspectPdfADocument(this.xref, trusted);
-    const names = inspectPdfANames(this.xref, trusted);
+    const { names, fontFlags } = inspectPdfANamesAndFontFlags(
+      this.xref,
+      trusted
+    );
     const metadata = inspectPdfAMetadata(this.xref, trusted);
     const embeddedFiles = inspectPdfAEmbeddedFiles(this.xref, trusted);
     const usedGlyphs = new Map();
@@ -1193,6 +1196,7 @@ class PDFDocument {
     const fonts = await inspectPdfAFonts(this.xref, trusted, usedGlyphs, name =>
       fetchBuiltInCMap(name, cmaps)
     );
+    fonts.checks.push(fontFlags);
     const { colors, transparency, usedForms, resourceDefaults } =
       await inspectPdfAGraphics(this.xref, trusted);
     const content = inspectPdfAContent(

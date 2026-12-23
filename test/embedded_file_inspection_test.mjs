@@ -708,6 +708,77 @@ test("XMP-only inspection keeps original bytes and skips a malformed name tree",
   }
 });
 
+test("Font flags are checked independently of text use and font names", async () => {
+  const descriptor = flags =>
+    `<< /Type /FontDescriptor /FontName /Example /Flags ${flags} >>`;
+  for (const [options, expected] of [
+    [{}, "not-applicable"],
+    [{ recovery: true }, "unknown"],
+    [{ documentObjects: [[8, descriptor(32)]] }, "pass"],
+    [
+      {
+        documentObjects: [
+          [8, descriptor("9 0 R")],
+          [9, "68"],
+        ],
+      },
+      "pass",
+    ],
+    [{ documentObjects: [[8, descriptor("90 0 R")]] }, "unknown"],
+    [
+      {
+        documentObjects: [
+          [8, descriptor(4)],
+          [9, descriptor(36)],
+        ],
+      },
+      "fail",
+    ],
+    [
+      {
+        documentObjects: [
+          [8, descriptor(0)],
+          [9, descriptor("/Bad")],
+        ],
+      },
+      "fail",
+    ],
+    [
+      {
+        documentObjects: [
+          [8, "<< /Type /Font /Subtype /Type0 /DescendantFonts [9 0 R] >>"],
+          [
+            9,
+            "<< /Subtype /CIDFontType2 /FontDescriptor << /FontName /Example /Flags 0 >> >>",
+          ],
+        ],
+      },
+      "fail",
+    ],
+  ]) {
+    const task = getDocument({
+      data: fixture(options),
+      isEvalSupported: false,
+    });
+    try {
+      const doc = await task.promise;
+      const { fonts } = await doc.getPdfAFileInspection();
+      const finding = fonts.checks.find(item => item.id === "PDF-FONT-FLAGS");
+      assert.equal(finding?.status, expected, JSON.stringify(options));
+      if (expected === "fail") {
+        assert.match(finding.location, /\/Flags$/);
+        assert.match(finding.detail, /\/Flags (?:0|36)\b/);
+        assert.equal(
+          fonts.checks.find(item => item.id === "6.2.11.8-1").status,
+          "not-applicable"
+        );
+      }
+    } finally {
+      await task.destroy();
+    }
+  }
+});
+
 test("TrueType checks every Differences name separately from .notdef use", async () => {
   const content = "BT /F1 12 Tf 3 Tr (A) Tj ET";
   for (const [differences, encoding, usage] of [

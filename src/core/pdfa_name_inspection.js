@@ -19,6 +19,7 @@ import {
   UNREADABLE_PDF_A_OBJECT,
 } from "./pdfa_object_inspection.js";
 import { BaseStream } from "./base_stream.js";
+import { checkFontFlags } from "../../packages/pdfa-validator/index.js";
 
 const PDF_A_NAME_RULE = "6.1.8-1";
 const MAX_DEPTH = 64;
@@ -42,6 +43,12 @@ class NameInspection {
       "",
       "No applicable PDF name found."
     );
+    this.fontFlags = {
+      id: "PDF-FONT-FLAGS",
+      status: "not-applicable",
+      location: "",
+      detail: "No font descriptor found in the effective PDF objects.",
+    };
     this.remaining = MAX_VISITS;
     this.objects = new Set();
     this.fonts = new Set();
@@ -60,12 +67,23 @@ class NameInspection {
     }
   }
 
+  noteFlags(status, location, detail) {
+    if (RANK[status] > RANK[this.fontFlags.status]) {
+      this.fontFlags = { id: "PDF-FONT-FLAGS", status, location, detail };
+    }
+  }
+
+  incomplete(path, detail) {
+    this.note("unknown", path, detail);
+    this.noteFlags("unknown", path, detail);
+  }
+
   take(path, depth) {
     if (this.remaining > 0 && depth <= MAX_DEPTH) {
       this.remaining--;
       return true;
     }
-    this.note("unknown", path, "The PDF name inspection limit was reached.");
+    this.incomplete(path, "The PDF object inspection limit was reached.");
     return false;
   }
 
@@ -141,10 +159,22 @@ class NameInspection {
 
   fontDescriptor(raw, path) {
     const descriptor = this.objectDictionary(raw, path);
-    if (descriptor && !this.descriptors.has(descriptor)) {
-      this.descriptors.add(descriptor);
-      this.field(descriptor, "FontName", path, "fontNames");
+    if (!descriptor) {
+      if (!absent(raw)) {
+        this.noteFlags("unknown", path, "Cannot resolve the font descriptor.");
+      }
+      return;
     }
+    if (this.descriptors.has(descriptor)) {
+      return;
+    }
+    this.descriptors.add(descriptor);
+    this.field(descriptor, "FontName", path, "fontNames");
+    // Table 123 applies even to unused resources. Reuse this bounded
+    // inventory rather than limiting the check to text-showing operators.
+    const flags = resolvePdfAObject(this.xref, descriptor.getRaw("Flags"));
+    const { status, detail } = checkFontFlags(flags);
+    this.noteFlags(status, `${path}/Flags`, detail);
   }
 
   font(raw, path, depth) {
@@ -498,6 +528,17 @@ class NameInspection {
       return;
     }
     const value = this.resolve(raw, path);
+    if (
+      value === undefined &&
+      raw instanceof Ref &&
+      this.xref.getEntry(raw.num)
+    ) {
+      this.noteFlags(
+        "unknown",
+        path,
+        "An active object could not be inspected."
+      );
+    }
     const stream = value instanceof BaseStream;
     const object = stream ? value.dict : value;
     if (!(object instanceof Dict) && !Array.isArray(object)) {
@@ -518,10 +559,9 @@ class NameInspection {
       : object.getRawEntries();
     for (const [key, item] of entries) {
       if (this.remaining <= 0) {
-        this.note(
-          "unknown",
+        this.incomplete(
           location,
-          "The PDF name inspection limit was reached."
+          "The PDF object inspection limit was reached."
         );
         break;
       }
@@ -532,11 +572,10 @@ class NameInspection {
   }
 }
 
-function inspectPdfANames(xref, trusted) {
+function inspectPdfANamesAndFontFlags(xref, trusted) {
   const inspection = new NameInspection(xref);
   if (!trusted || xref.encrypt) {
-    inspection.note(
-      "unknown",
+    inspection.incomplete(
       "/Root",
       "The effective PDF objects could not be fully established."
     );
@@ -547,25 +586,26 @@ function inspectPdfANames(xref, trusted) {
       MAX_REFS
     );
     if (!inventory.complete) {
-      inspection.note(
-        "unknown",
+      inspection.incomplete(
         "/Root",
         "The effective PDF object inventory exceeded its inspection limit."
       );
     }
     for (const ref of inventory.refs) {
       if (inspection.remaining <= 0) {
-        inspection.note(
-          "unknown",
+        inspection.incomplete(
           "/Root",
-          "The PDF name inspection limit was reached."
+          "The PDF object inspection limit was reached."
         );
         break;
       }
       inspection.visit(ref, "/Root", 0);
     }
   }
-  return { checks: [inspection.result], counts: inspection.counts };
+  return {
+    names: { checks: [inspection.result], counts: inspection.counts },
+    fontFlags: inspection.fontFlags,
+  };
 }
 
-export { inspectPdfANames };
+export { inspectPdfANamesAndFontFlags };
