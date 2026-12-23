@@ -779,6 +779,81 @@ test("Font flags are checked independently of text use and font names", async ()
   }
 });
 
+test("Reserved flags are independent of the symbol pair on each descriptor", async () => {
+  const descriptor = flags =>
+    `<< /Type /FontDescriptor /FontName /Example /Flags ${flags} >>`;
+  for (const [options, expected, pair] of [
+    [{}, "not-applicable", "not-applicable"],
+    [{ recovery: true }, "unknown", "unknown"],
+    [{ documentObjects: [[8, descriptor(262178)]] }, "pass", "pass"],
+    [{ documentObjects: [[8, descriptor(36)]] }, "pass", "fail"],
+    [{ documentObjects: [[8, descriptor("90 0 R")]] }, "unknown", "unknown"],
+    [
+      {
+        documentObjects: [
+          [8, descriptor("9 0 R")],
+          [9, "2147483680"],
+        ],
+      },
+      "fail",
+      "pass",
+    ],
+    [
+      {
+        documentObjects: [
+          [8, descriptor(0)],
+          [9, descriptor(48)],
+        ],
+      },
+      "fail",
+      "fail",
+    ],
+    [
+      {
+        documentObjects: [
+          [8, descriptor(48)],
+          [9, descriptor("/Bad")],
+        ],
+      },
+      "fail",
+      "unknown",
+    ],
+    [
+      {
+        documentObjects: [
+          [8, "<< /Type /Font /Subtype /Type0 /DescendantFonts [9 0 R] >>"],
+          [9, "<< /Subtype /CIDFontType2 /FontDescriptor << /Flags 132 >> >>"],
+        ],
+      },
+      "fail",
+      "pass",
+    ],
+  ]) {
+    const task = getDocument({
+      data: fixture(options),
+      isEvalSupported: false,
+    });
+    try {
+      const doc = await task.promise;
+      const { fonts } = await doc.getPdfAFileInspection();
+      const finding = id => fonts.checks.find(item => item.id === id);
+      const reserved = finding("PDF-FONT-FLAGS-RESERVED");
+      assert.equal(reserved?.status, expected, JSON.stringify(options));
+      assert.equal(finding("PDF-FONT-FLAGS").status, pair);
+      if (expected === "fail") {
+        assert.match(reserved.location, /\/Flags$/);
+        assert.match(reserved.detail, /\/Flags (?:48|132|2147483680)\b/);
+      }
+      if (expected === "fail" && pair === "fail") {
+        assert.equal(reserved.location, "Objekt 9 0 R/Flags");
+        assert.equal(finding("PDF-FONT-FLAGS").location, "Objekt 8 0 R/Flags");
+      }
+    } finally {
+      await task.destroy();
+    }
+  }
+});
+
 test("TrueType checks every Differences name separately from .notdef use", async () => {
   const content = "BT /F1 12 Tf 3 Tr (A) Tj ET";
   for (const [differences, encoding, usage] of [

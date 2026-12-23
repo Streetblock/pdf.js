@@ -1196,7 +1196,7 @@ class PDFDocument {
     const fonts = await inspectPdfAFonts(this.xref, trusted, usedGlyphs, name =>
       fetchBuiltInCMap(name, cmaps)
     );
-    fonts.checks.push(fontFlags);
+    fonts.checks.push(...fontFlags);
     const { colors, transparency, usedForms, resourceDefaults } =
       await inspectPdfAGraphics(this.xref, trusted);
     const content = inspectPdfAContent(

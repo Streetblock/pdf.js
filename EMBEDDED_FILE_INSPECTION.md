@@ -150,7 +150,11 @@ glyph selection. `PDF-FONT-FLAGS` requires exactly one of bits 3 and 6
 font descriptors for CIDFonts and unused resources. It passes the resolved
 value to the validator, including for fonts never selected by a text
 operator. Unavailable values and incomplete inventories remain open.
-This check covers the bit pair only, not the actual repertoire or reserved bits.
+`PDF-FONT-FLAGS-RESERVED` independently checks that positions 5,
+8–16 and 20–32 are clear. A failure identifies the set reserved positions
+and retains its own descriptor location. Bit 32 also exceeds the PDF/A
+integer range checked separately by `6.1.13-1`. The actual character
+repertoire remains outside both descriptor checks.
 
 The Symbolic bit still selects the TrueType lookup path for a resolved
 Flags integer, even if the pair fails its own check. Missing or unreadable

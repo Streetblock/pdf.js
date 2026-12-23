@@ -13,15 +13,22 @@
  * limitations under the License.
  */
 
+import {
+  checkFontFlags,
+  checkReservedFontFlags,
+} from "../../packages/pdfa-validator/index.js";
 import { Dict, isName, Name, Ref } from "./primitives.js";
 import {
   resolvePdfAObject,
   UNREADABLE_PDF_A_OBJECT,
 } from "./pdfa_object_inspection.js";
 import { BaseStream } from "./base_stream.js";
-import { checkFontFlags } from "../../packages/pdfa-validator/index.js";
 
 const PDF_A_NAME_RULE = "6.1.8-1";
+const FLAG_CHECKS = {
+  "PDF-FONT-FLAGS": checkFontFlags,
+  "PDF-FONT-FLAGS-RESERVED": checkReservedFontFlags,
+};
 const MAX_DEPTH = 64;
 const MAX_VISITS = 65_536;
 const MAX_REFS = 32_768;
@@ -43,12 +50,12 @@ class NameInspection {
       "",
       "No applicable PDF name found."
     );
-    this.fontFlags = {
-      id: "PDF-FONT-FLAGS",
+    this.fontFlags = Object.keys(FLAG_CHECKS).map(id => ({
+      id,
       status: "not-applicable",
       location: "",
       detail: "No font descriptor found in the effective PDF objects.",
-    };
+    }));
     this.remaining = MAX_VISITS;
     this.objects = new Set();
     this.fonts = new Set();
@@ -67,15 +74,21 @@ class NameInspection {
     }
   }
 
-  noteFlags(status, location, detail) {
-    if (RANK[status] > RANK[this.fontFlags.status]) {
-      this.fontFlags = { id: "PDF-FONT-FLAGS", status, location, detail };
+  noteFlags(location, flags, unavailable = null) {
+    // The strongest findings may come from different descriptors.
+    for (const finding of this.fontFlags) {
+      const { status, detail } = unavailable
+        ? { status: "unknown", detail: unavailable }
+        : FLAG_CHECKS[finding.id](flags);
+      if (RANK[status] > RANK[finding.status]) {
+        Object.assign(finding, { status, location, detail });
+      }
     }
   }
 
   incomplete(path, detail) {
     this.note("unknown", path, detail);
-    this.noteFlags("unknown", path, detail);
+    this.noteFlags(path, null, detail);
   }
 
   take(path, depth) {
@@ -161,7 +174,7 @@ class NameInspection {
     const descriptor = this.objectDictionary(raw, path);
     if (!descriptor) {
       if (!absent(raw)) {
-        this.noteFlags("unknown", path, "Cannot resolve the font descriptor.");
+        this.noteFlags(path, null, "Cannot resolve the font descriptor.");
       }
       return;
     }
@@ -173,8 +186,7 @@ class NameInspection {
     // Table 123 applies even to unused resources. Reuse this bounded
     // inventory rather than limiting the check to text-showing operators.
     const flags = resolvePdfAObject(this.xref, descriptor.getRaw("Flags"));
-    const { status, detail } = checkFontFlags(flags);
-    this.noteFlags(status, `${path}/Flags`, detail);
+    this.noteFlags(`${path}/Flags`, flags);
   }
 
   font(raw, path, depth) {
@@ -533,11 +545,7 @@ class NameInspection {
       raw instanceof Ref &&
       this.xref.getEntry(raw.num)
     ) {
-      this.noteFlags(
-        "unknown",
-        path,
-        "An active object could not be inspected."
-      );
+      this.noteFlags(path, null, "An active object could not be inspected.");
     }
     const stream = value instanceof BaseStream;
     const object = stream ? value.dict : value;
