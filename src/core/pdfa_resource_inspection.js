@@ -15,6 +15,7 @@
 
 import { Dict, Name } from "./primitives.js";
 import { BaseStream } from "./base_stream.js";
+import { GraphicsStateInspection } from "./pdfa_graphics_state_inspection.js";
 import { UNREADABLE_PDF_A_OBJECT } from "./pdfa_object_inspection.js";
 
 const EXPLICIT_RESOURCES = "6.2.2-2";
@@ -57,6 +58,7 @@ class PdfAResourceInspection {
     this.resolve = resolve;
     this.used = new Set(usedForms);
     this.scopes = new Map();
+    this.graphics = new GraphicsStateInspection(resolve);
   }
 
   scope(owner, usageEstablished, glyph) {
@@ -75,6 +77,7 @@ class PdfAResourceInspection {
         glyphFont: glyph ? ownerIdentity : null,
         resources: this.resolve(owner.getRaw("Resources")),
         dependencies: new Set(),
+        xobjects: new Map(),
         referenced: new Set(),
         finding: null,
       };
@@ -103,6 +106,11 @@ class PdfAResourceInspection {
         ? this.resolve(category.getRaw(name.name))
         : null;
     const path = `/Resources/${group}/${name.name.slice(0, 127)}`;
+    if (group === "XObject") {
+      scope.xobjects.set(value, location);
+    } else if (group === "ExtGState" || group === "Pattern") {
+      this.graphics.resource(scope, group, value, location + " " + path);
+    }
     if ([resources, category, value].includes(UNREADABLE_PDF_A_OBJECT)) {
       this.note(scope, "unknown", location, `${path} could not be resolved.`);
     } else if (!isResource(group, value)) {
@@ -131,6 +139,16 @@ class PdfAResourceInspection {
   }
 
   operator(scope, operator, operands, location) {
+    if (operator === "ri") {
+      this.graphics.intent(
+        scope,
+        operands.length === 1 && !absent(operands[0])
+          ? operands[0]
+          : UNREADABLE_PDF_A_OBJECT,
+        location
+      );
+      return;
+    }
     if (operator === "SCN" || operator === "scn") {
       const last = operands.at(-1);
       if (last instanceof Name) {
@@ -154,6 +172,11 @@ class PdfAResourceInspection {
         location,
         `The resource operand of ${operator} could not be established.`
       );
+      if (operator === "gs") {
+        this.graphics.resource(scope, group, UNREADABLE_PDF_A_OBJECT, location);
+      } else if (operator === "Do") {
+        scope.xobjects.set(UNREADABLE_PDF_A_OBJECT, location);
+      }
     } else if (
       name instanceof Name &&
       (group !== "ColorSpace" ||

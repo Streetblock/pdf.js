@@ -20,12 +20,17 @@ import {
 } from "./pdfa_resource_inspection.js";
 import { HEX_STRING_RULES, inspectPdfAHexString } from "./pdfa_raw_syntax.js";
 import {
+  PdfAXObjectInspection,
+  XOBJECT_RULES,
+} from "./pdfa_xobject_inspection.js";
+import {
   readPdfAStreamBytes,
   resolvePdfAObject,
   UNREADABLE_PDF_A_OBJECT,
 } from "./pdfa_object_inspection.js";
 import { BaseStream } from "./base_stream.js";
 import { EvaluatorPreprocessor } from "./evaluator.js";
+import { GRAPHICS_STATE_RULES } from "./pdfa_graphics_state_inspection.js";
 import { inspectPdfAInlineImageFilters } from "./pdfa_inline_image_inspection.js";
 import { SCALAR_RULES } from "./pdfa_scalar_inspection.js";
 
@@ -36,11 +41,12 @@ const MAX_GRAPHICS_STACK = 28;
 const TOKEN_RULES = [
   ...HEX_STRING_RULES,
   ...SCALAR_RULES,
+  ...GRAPHICS_STATE_RULES,
   GRAPHICS_STACK,
   DEFINED_OPERATORS,
 ];
 const STREAM_RULES = [...TOKEN_RULES, INLINE_FILTER];
-const IDS = [...STREAM_RULES, EXPLICIT_RESOURCES];
+const IDS = [...STREAM_RULES, EXPLICIT_RESOURCES, ...XOBJECT_RULES];
 const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
 const MAX_DEPTH = 64;
 const MAX_VISITS = 32_768;
@@ -55,6 +61,7 @@ class PdfAContentInspection {
     this.xref = xref;
     this.usedForms = usedForms;
     this.usedGlyphs = usedGlyphs;
+    this.xobjects = new PdfAXObjectInspection(this);
     this.resources = new PdfAResourceInspection(
       raw => this.resolve(raw),
       usedForms
@@ -154,6 +161,10 @@ class PdfAContentInspection {
       absent(subtype) &&
       this.resolve(dict.getRaw("PatternType")) === 1;
     if (form || tiling) {
+      // Some used Forms, notably graphics-state soft masks, have no Do.
+      if (form && this.usedForms.has(dict.objId || value)) {
+        this.xobjects.external(value, path);
+      }
       this.content([value], path, {
         owner: dict,
         usageEstablished: this.usedForms.has(dict.objId || value),
@@ -319,6 +330,7 @@ class PdfAContentInspection {
       : null;
     const incomplete = detail => {
       this.unknown(STREAM_RULES, path, detail);
+      this.xobjects.incomplete(resourceScope, path);
       if (resourceScope) {
         this.resources.note(resourceScope, "unknown", path, detail);
       } else if (usageEstablished && !font) {
@@ -342,6 +354,9 @@ class PdfAContentInspection {
         return;
       }
       const identity = stream.dict.objId || stream;
+      if (!owner && !font) {
+        this.xobjects.external(stream, path, { appearance: true });
+      }
       const resourceOwner = owner || font || stream.dict;
       const ownerIdentity = resourceOwner.objId || resourceOwner;
       if (!resourceScope) {
@@ -397,8 +412,11 @@ class PdfAContentInspection {
     const scanned = inspectPdfAInlineImageFilters(data, this.tokens, {
       onHexString: token => inspectPdfAHexString(token, noteToken),
       onScalarFinding: noteToken,
-      onInlineImage: (dict, offset) =>
-        this.resources.inlineImage(resourceScope, dict, tokenLocation(offset)),
+      onInlineImage: (dict, offset) => {
+        const location = tokenLocation(offset);
+        this.resources.inlineImage(resourceScope, dict, location);
+        this.xobjects.inline(resourceScope, dict, location);
+      },
       onOperator: (operator, offset, operands) => {
         // The non-null entries are the PDF 1.7 operators from Annex A.
         if (!EvaluatorPreprocessor.opMap[operator]) {
@@ -449,6 +467,7 @@ class PdfAContentInspection {
       detail
     );
     if (!scanned.complete) {
+      this.xobjects.incomplete(resourceScope, path);
       const incompleteDetail =
         "The content stream could not be fully tokenized.";
       this.unknown(TOKEN_RULES, path, incompleteDetail);
@@ -458,6 +477,8 @@ class PdfAContentInspection {
 
   finish() {
     const evidence = this.resources.finish();
+    this.resources.graphics.finish(this.resources, this.note.bind(this));
+    this.xobjects.finish(this.resources);
     if (evidence) {
       this.note(
         evidence.id,

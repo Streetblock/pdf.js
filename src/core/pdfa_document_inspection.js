@@ -24,6 +24,8 @@ const MAX_VISITS = 16_384;
 const UNREADABLE = Symbol("unreadable");
 const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
 const DOCUMENT_METADATA = "6.6.2.1-1";
+const PERMISSIONS = "6.1.12-1";
+const SIGNATURE_REFERENCES = "6.1.12-2";
 const PAGE_BOX_SIZE = "6.1.13-11";
 const MIN_PAGE_EXTENT = 3;
 const MAX_PAGE_EXTENT = 14400;
@@ -71,6 +73,8 @@ const OPTIONAL_CONTENT_RULES = [
 ];
 const ALL_RULES = [
   "PDF-CATALOG",
+  PERMISSIONS,
+  SIGNATURE_REFERENCES,
   DOCUMENT_METADATA,
   "6.5.2-1",
   "6.4.1-2",
@@ -190,6 +194,8 @@ class PdfADocumentInspection {
     this.nameNodes = new Set();
     this.outlineItems = new Set();
     this.formFields = new Set();
+    this.docMDP = false;
+    this.signatures = new Set();
     this.counts = {
       pageTreeNodes: 0,
       pages: 0,
@@ -281,6 +287,7 @@ class PdfADocumentInspection {
       "Trailer /Root is not an indirect reference."
     );
     this.requireName("PDF-CATALOG", catalog, "Type", "Catalog", path);
+    this.permissions(catalog, path);
     this.documentMetadata(catalog, path);
     const pages = catalog.getRaw("Pages");
     this.check(
@@ -334,6 +341,98 @@ class PdfADocumentInspection {
       catalog.getRaw("OCProperties"),
       `${path}/OCProperties`
     );
+  }
+
+  permissions(catalog, path) {
+    const raw = catalog.getRaw("Perms");
+    const perms = this.resolve(raw, true);
+    if (isAbsent(perms)) {
+      return;
+    }
+    path = referenceLocation(`${path}/Perms`, raw);
+    if (!(perms instanceof Dict)) {
+      this.unknown(
+        [PERMISSIONS, SIGNATURE_REFERENCES],
+        path,
+        "The permissions dictionary could not be read."
+      );
+      return;
+    }
+    this.note(
+      PERMISSIONS,
+      "pass",
+      path,
+      "Only permitted keys in the permissions dictionary."
+    );
+    for (const [key] of perms.getRawEntries()) {
+      if (!this.take([PERMISSIONS], path, 0)) {
+        break;
+      }
+      if (key !== "UR3" && key !== "DocMDP") {
+        this.forbidEntry(PERMISSIONS, perms, key, path);
+      }
+    }
+    const mdp = this.resolve(perms.getRaw("DocMDP"), true);
+    if (isAbsent(mdp)) {
+      return;
+    }
+    if (!(mdp instanceof Dict)) {
+      this.unknown(
+        [SIGNATURE_REFERENCES],
+        path + "/DocMDP",
+        "The certification signature could not be read."
+      );
+      return;
+    }
+    this.docMDP = true;
+    this.signatureReferences(perms.getRaw("DocMDP"), path + "/DocMDP");
+    this.signatureReferences(perms.getRaw("UR3"), path + "/UR3");
+  }
+
+  // Inspect the signature reference dictionaries, never the signed payload.
+  // The condition is document-wide, including additional signature fields.
+  signatureReferences(raw, path) {
+    const signature = this.resolve(raw, true);
+    if (isAbsent(signature) || this.signatures.has(signature)) {
+      return;
+    }
+    const rules = [SIGNATURE_REFERENCES];
+    path = referenceLocation(path, raw);
+    if (!(signature instanceof Dict)) {
+      this.unknown(rules, path, "Unreadable signature dictionary.");
+      return;
+    }
+    this.signatures.add(signature);
+    const references = this.resolve(signature.getRaw("Reference"), true);
+    if (isAbsent(references)) {
+      return;
+    }
+    if (!Array.isArray(references)) {
+      this.unknown(
+        rules,
+        path + "/Reference",
+        "Unreadable signature reference array."
+      );
+      return;
+    }
+    for (const [index, item] of references.entries()) {
+      const location = referenceLocation(`${path}/Reference[${index}]`, item);
+      if (!this.take(rules, location, 0)) {
+        return;
+      }
+      const dict = this.resolve(item);
+      if (!(dict instanceof Dict)) {
+        this.unknown(
+          rules,
+          location,
+          "Unreadable signature reference dictionary."
+        );
+        continue;
+      }
+      for (const key of ["DigestLocation", "DigestMethod", "DigestValue"]) {
+        this.forbidEntry(SIGNATURE_REFERENCES, dict, key, location);
+      }
+    }
   }
 
   documentMetadata(catalog, path) {
@@ -1548,7 +1647,12 @@ class PdfADocumentInspection {
     path = referenceLocation(path, raw);
     if (!(form instanceof Dict)) {
       this.unknown(
-        [...FORM_FIELD_RULES, NEED_APPEARANCES, XFA],
+        [
+          ...FORM_FIELD_RULES,
+          NEED_APPEARANCES,
+          XFA,
+          ...(this.docMDP ? [SIGNATURE_REFERENCES] : []),
+        ],
         path,
         "Interactive form dictionary could not be inspected."
       );
@@ -1581,8 +1685,10 @@ class PdfADocumentInspection {
     this.fields(form.getRaw("Fields"), `${path}/Fields`, 0);
   }
 
-  fields(raw, path, depth) {
-    const rules = FORM_FIELD_RULES;
+  fields(raw, path, depth, inheritedType = null) {
+    const rules = this.docMDP
+      ? [...FORM_FIELD_RULES, SIGNATURE_REFERENCES]
+      : FORM_FIELD_RULES;
     const fields = this.resolve(raw);
     if (!Array.isArray(fields)) {
       this.unknown(
@@ -1607,6 +1713,18 @@ class PdfADocumentInspection {
         continue;
       }
       this.formFields.add(field);
+      const fieldType = this.docMDP
+        ? (this.resolve(field.getRaw("FT"), true) ?? inheritedType)
+        : null;
+      if (isName(fieldType, "Sig")) {
+        this.signatureReferences(field.getRaw("V"), location + "/V");
+      } else if (fieldType === UNREADABLE) {
+        this.unknown(
+          [SIGNATURE_REFERENCES],
+          location + "/FT",
+          "Unreadable field type."
+        );
+      }
       const subtype = this.resolve(field.getRaw("Subtype"), true);
       if (subtype === UNREADABLE) {
         this.unknown(
@@ -1634,7 +1752,7 @@ class PdfADocumentInspection {
       }
       const kids = field.getRaw("Kids");
       if (!isAbsent(kids)) {
-        this.fields(kids, `${location}/Kids`, depth + 1);
+        this.fields(kids, `${location}/Kids`, depth + 1, fieldType);
       }
     }
   }

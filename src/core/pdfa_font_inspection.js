@@ -73,12 +73,31 @@ import { BaseStream } from "./base_stream.js";
 import { decryptType1CharString } from "./type1_parser.js";
 import { EvaluatorPreprocessor } from "./evaluator.js";
 import { FlateStream } from "./flate_stream.js";
+import { getStdFontMap } from "./standard_fonts.js";
 import { inspectPdfAType1CharString } from "./pdfa_type1_charstring_inspection.js";
 import { inspectPdfAType1Seac } from "./pdfa_type1_seac_inspection.js";
 import { MissingDataException } from "./core_utils.js";
 import { readFlate } from "./pdfa_xref_inspection.js";
 import { Stream } from "./stream.js";
 
+const FONT_TYPE = "6.2.11.2-1";
+const FONT_SUBTYPE = "6.2.11.2-2";
+const BASE_FONT = "6.2.11.2-3";
+const FIRST_CHAR = "6.2.11.2-4";
+const LAST_CHAR = "6.2.11.2-5";
+const WIDTHS = "6.2.11.2-6";
+const PROGRAM_SUBTYPE = "6.2.11.2-7";
+const CID_TO_GID = "6.2.11.3.2-1";
+const DICTIONARY_RULES = [
+  FONT_TYPE,
+  FONT_SUBTYPE,
+  BASE_FONT,
+  FIRST_CHAR,
+  LAST_CHAR,
+  WIDTHS,
+  PROGRAM_SUBTYPE,
+  CID_TO_GID,
+];
 const CID_SYSTEM = "6.2.11.3.1-1";
 const CMAP_EMBEDDED = "6.2.11.3.3-1";
 const CMAP_REFERENCE = "6.2.11.3.3-3";
@@ -98,6 +117,7 @@ const FORBIDDEN_UNICODE_VALUES = ["\u0000", "\uFEFF", "\uFFFE"];
 const ENCODING_RULES = [...CID_RULES, ...TTF_RULES];
 const TEXT_RULES = [...ENCODING_RULES, NOTDEF, ...UNICODE_RULES];
 const RULES = [EMBEDDED, GLYPH, ...TEXT_RULES];
+const ALL_RULES = [...DICTIONARY_RULES, ...RULES];
 const UNKNOWN = Symbol("unknown");
 const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
 const MAX_DEPTH = 32;
@@ -110,6 +130,7 @@ const TOTAL_BYTES = 16 * 1024 * 1024;
 const UNICODE_BYTES = 2 * 1024 * 1024;
 const MAX_USE_CMAP_DEPTH = 5;
 const FONT_KEYS = ["FontFile", "FontFile2", "FontFile3"];
+const PROGRAM_TYPES = new Set(["Type1C", "CIDFontType0C", "OpenType"]);
 const SIMPLE_FONT_TYPES = new Set(["Type1", "MMType1", "Type3", "TrueType"]);
 const UNICODE_ENCODINGS = new Set([
   "MacRomanEncoding",
@@ -151,6 +172,7 @@ class PdfAFontInspection {
     this.cidUnicodeTables = new Map();
     this.type1Budget = { remaining: MAX_TYPE1_OPERATIONS };
     this.fonts = new Map();
+    this.checkedDictionaries = new Set();
     this.visits = 0;
     this.operators = 0;
     this.counts = { pages: 0, streams: 0, fonts: 0, glyphs: 0 };
@@ -162,7 +184,7 @@ class PdfAFontInspection {
     }
   }
 
-  unknown(path, detail, ids = RULES) {
+  unknown(path, detail, ids = ALL_RULES) {
     for (const id of ids) {
       this.note(id, "unknown", path, detail);
     }
@@ -559,6 +581,9 @@ class PdfAFontInspection {
             ) {
               throw new Error("Invalid text showing operation");
             }
+            // Text showing selects a font even for an empty string or Tr 3.
+            // Merely declaring a resource or setting Tf does not use it.
+            this.checkFontDictionary(state.font, path + "/" + op);
             if (strings.some(item => item.length > 0)) {
               await this.show(strings, state, path + "/" + op, depth);
             }
@@ -923,6 +948,225 @@ class PdfAFontInspection {
     }
   }
 
+  dictionaryCheck(id, path, valid, detail) {
+    if (valid === UNKNOWN) {
+      this.unknown(path, "The original font entry could not be resolved.", [
+        id,
+      ]);
+    } else {
+      this.note(id, valid ? "pass" : "fail", path, detail);
+    }
+  }
+
+  checkWidths(font, path, standard) {
+    const first = this.field(font, "FirstChar");
+    const last = this.field(font, "LastChar");
+    const widths = this.field(font, "Widths");
+    const optional =
+      standard && absent(first) && absent(last) && absent(widths);
+    const code = value =>
+      value === UNKNOWN
+        ? UNKNOWN
+        : optional || (Number.isInteger(value) && value >= 0 && value <= 255);
+    this.dictionaryCheck(
+      FIRST_CHAR,
+      path + "/FirstChar",
+      code(first),
+      "FirstChar must be a one-byte character code unless the standard 14 exception applies."
+    );
+    this.dictionaryCheck(
+      LAST_CHAR,
+      path + "/LastChar",
+      code(last),
+      "LastChar must be a one-byte character code unless the standard 14 exception applies."
+    );
+    let valid = optional;
+    if (!optional && [first, last, widths].includes(UNKNOWN)) {
+      valid = UNKNOWN;
+    } else if (
+      Array.isArray(widths) &&
+      code(first) &&
+      code(last) &&
+      last >= first &&
+      widths.length === last - first + 1
+    ) {
+      valid = true;
+      // The one-byte bounds above limit this to 256 entries.
+      for (const raw of widths) {
+        const width = this.resolve(raw);
+        if (width === UNKNOWN) {
+          valid = UNKNOWN;
+        } else if (!Number.isFinite(width)) {
+          valid = false;
+          break;
+        }
+      }
+    }
+    this.dictionaryCheck(
+      WIDTHS,
+      path + "/Widths",
+      valid,
+      "Widths must contain one number per code from FirstChar through LastChar unless the standard 14 exception applies."
+    );
+  }
+
+  checkProgramEntries(font, path, cidType2) {
+    const descriptor = this.field(font, "FontDescriptor");
+    const location = path + "/FontDescriptor";
+    if (!absent(descriptor) && !(descriptor instanceof Dict)) {
+      this.unknown(
+        location,
+        "The original font descriptor cannot be inspected.",
+        cidType2 ? [PROGRAM_SUBTYPE, CID_TO_GID] : [PROGRAM_SUBTYPE]
+      );
+      return;
+    }
+    let embedded = false;
+    if (descriptor instanceof Dict) {
+      for (const key of FONT_KEYS) {
+        const program = this.field(descriptor, key);
+        if (absent(program)) {
+          continue;
+        }
+        const filePath = location + "/" + key;
+        if (
+          !(program instanceof BaseStream) ||
+          !(program.dict instanceof Dict)
+        ) {
+          this.unknown(
+            filePath,
+            "The font program stream could not be inspected.",
+            cidType2 ? [PROGRAM_SUBTYPE, CID_TO_GID] : [PROGRAM_SUBTYPE]
+          );
+          continue;
+        }
+        embedded = true;
+        const subtype = this.field(program.dict, "Subtype");
+        this.dictionaryCheck(
+          PROGRAM_SUBTYPE,
+          filePath + "/Subtype",
+          subtype === UNKNOWN
+            ? UNKNOWN
+            : absent(subtype) ||
+                (subtype instanceof Name && PROGRAM_TYPES.has(subtype.name)),
+          "A font file Subtype, if present, must be Type1C, CIDFontType0C or OpenType."
+        );
+      }
+    }
+    if (!embedded) {
+      this.note(
+        PROGRAM_SUBTYPE,
+        "pass",
+        location,
+        "No font file subtype is declared."
+      );
+    } else if (cidType2) {
+      const map = this.field(font, "CIDToGIDMap");
+      this.dictionaryCheck(
+        CID_TO_GID,
+        path + "/CIDToGIDMap",
+        map === UNKNOWN
+          ? UNKNOWN
+          : isName(map, "Identity") || map instanceof BaseStream,
+        "An embedded CIDFontType2 requires an explicit /Identity name or a CIDToGIDMap stream."
+      );
+    }
+  }
+
+  checkFontDictionary(font, path, descendant = false) {
+    if (
+      !(font instanceof Dict) ||
+      this.checkedDictionaries.size >= MAX_VISITS
+    ) {
+      this.unknown(
+        path,
+        "The used font dictionary could not be inspected.",
+        DICTIONARY_RULES
+      );
+      return;
+    }
+    const subtype = this.field(font, "Subtype");
+    const simple =
+      subtype instanceof Name && SIMPLE_FONT_TYPES.has(subtype.name);
+    const composite = isName(subtype, "Type0");
+    const cidType2 = isName(subtype, "CIDFontType2");
+    // Check the role before deduplication: using a descendant directly as
+    // a simple font must not be hidden by an earlier valid Type 0 use.
+    const correctRole = descendant
+      ? cidType2 || isName(subtype, "CIDFontType0")
+      : simple || composite;
+    this.dictionaryCheck(
+      FONT_SUBTYPE,
+      path + "/Subtype",
+      subtype === UNKNOWN ? UNKNOWN : correctRole,
+      "The font Subtype must be a permitted name for this font dictionary."
+    );
+    if (this.checkedDictionaries.has(font)) {
+      return;
+    }
+    this.checkedDictionaries.add(font);
+    const type = this.field(font, "Type");
+    this.dictionaryCheck(
+      FONT_TYPE,
+      path + "/Type",
+      type === UNKNOWN ? UNKNOWN : isName(type, "Font"),
+      "The font Type must be /Font."
+    );
+    const base = this.field(font, "BaseFont");
+    if (!isName(subtype, "Type3")) {
+      this.dictionaryCheck(
+        BASE_FONT,
+        path + "/BaseFont",
+        base === UNKNOWN || subtype === UNKNOWN
+          ? UNKNOWN
+          : base instanceof Name && !!base.name,
+        "Every font except Type 3 requires a BaseFont name."
+      );
+    }
+    if (subtype === UNKNOWN) {
+      this.unknown(path, "The font subtype is unresolved.", [
+        FIRST_CHAR,
+        LAST_CHAR,
+        WIDTHS,
+        CID_TO_GID,
+      ]);
+    } else if (simple) {
+      // Only canonical Type 1 names qualify. The renderer also substitutes
+      // aliases such as Arial and strips subset prefixes; neither is evidence.
+      const standard =
+        isName(subtype, "Type1") &&
+        base instanceof Name &&
+        getStdFontMap()[base.name] === base.name;
+      if (isName(subtype, "Type1") && base === UNKNOWN) {
+        this.unknown(
+          path,
+          "The standard font exception cannot be determined.",
+          [FIRST_CHAR, LAST_CHAR, WIDTHS]
+        );
+      } else {
+        this.checkWidths(font, path, standard);
+      }
+    }
+    this.checkProgramEntries(font, path, cidType2);
+    if (composite && !descendant) {
+      const children = this.field(font, "DescendantFonts");
+      const childPath = path + "/DescendantFonts";
+      if (Array.isArray(children) && children.length === 1) {
+        this.checkFontDictionary(
+          this.resolve(children[0]),
+          childPath + "[0]",
+          true
+        );
+      } else {
+        this.unknown(
+          childPath,
+          "A unique descendant font could not be established.",
+          [FONT_TYPE, FONT_SUBTYPE, BASE_FONT, PROGRAM_SUBTYPE, CID_TO_GID]
+        );
+      }
+    }
+  }
+
   async fontInfo(font, path) {
     const type = this.field(font, "Subtype");
     const composite = isName(type, "Type0");
@@ -991,7 +1235,7 @@ class PdfAFontInspection {
         isName(this.field(target, "Subtype"), "CIDFontType2")
       ) {
         const map = this.field(target, "CIDToGIDMap");
-        if (absent(map) || isName(map, "Identity")) {
+        if (isName(map, "Identity")) {
           cidMap = null;
         } else if (map instanceof BaseStream) {
           const bytes = await this.bytes(map);
@@ -2009,7 +2253,7 @@ class PdfAFontInspection {
 
   finish() {
     return {
-      checks: [...RULES, REPERTOIRE].map(
+      checks: [...ALL_RULES, REPERTOIRE].map(
         id =>
           this.checks.get(id) || {
             id,

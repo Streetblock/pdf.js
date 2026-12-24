@@ -43,6 +43,7 @@ const MAX_SECTIONS = 128;
 const MAX_ENTRIES = 100_000;
 const MAX_OBJECT_STREAMS = 512;
 const OBJECT_BOUNDARIES = "6.1.9-1";
+const INDIRECT_OBJECTS = "6.1.13-7";
 const STREAM_IDS = ["6.1.7.1-1", "6.1.7.1-2", "6.1.7.1-3", "6.1.7.2-1"];
 const IDS = [
   "6.1.4-2",
@@ -53,6 +54,7 @@ const IDS = [
   "PDF-XREF-PREV",
   "PDF-OBJECT-STREAM",
   OBJECT_BOUNDARIES,
+  INDIRECT_OBJECTS,
   ...HEX_STRING_RULES,
   ...SCALAR_RULES,
   ...STREAM_IDS,
@@ -1131,6 +1133,35 @@ class PdfAXRefInspection {
       }
     }
     const headerStatus = this.checks.get("PDF-XREF-ENTRY")?.status;
+    // Count live entries in the effective revision, including objects in
+    // object streams. Neither /Size nor the highest object number is a count.
+    const complete =
+      effectiveComplete &&
+      headerStatus === "pass" &&
+      ["PDF-XREF-STREAM", id].every(
+        rule => !["fail", "unknown"].includes(this.checks.get(rule)?.status)
+      );
+    if (complete) {
+      let count = 0;
+      for (const entry of latest.values()) {
+        if (entry.type === 1 || entry.type === 2) {
+          count++;
+        }
+      }
+      this.note(
+        INDIRECT_OBJECTS,
+        count <= 8388607 ? "pass" : "fail",
+        revisions.at(-1).primary.offset,
+        `${count} active indirect objects; the limit is 8388607.`
+      );
+    } else {
+      this.note(
+        INDIRECT_OBJECTS,
+        "unknown",
+        null,
+        "Incomplete indirect object inventory."
+      );
+    }
     this.inspectObjects(
       latest,
       revisions,
