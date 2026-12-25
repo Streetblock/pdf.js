@@ -318,6 +318,7 @@ class PdfAContentLexer extends PdfAScalarLexer {
   getObj() {
     const { bytes, end } = this.stream;
     this.previousTokenStart = this.lastTokenStart;
+    this.previousTokenEnd = this.tokenEnd;
     this.lastTokenStart = skipWhite(bytes, this.tokenEnd, end);
     return super.getObj();
   }
@@ -326,7 +327,7 @@ class PdfAContentLexer extends PdfAScalarLexer {
 function inspectPdfAInlineImageFilters(
   bytes,
   remainingTokens = MAX_TOKENS,
-  { onHexString, onScalarFinding, onOperator, onInlineImage } = {}
+  { onHexString, onScalarFinding, onOperator, onInlineImage, boundaries } = {}
 ) {
   let tokens = 0,
     images = 0,
@@ -335,6 +336,8 @@ function inspectPdfAInlineImageFilters(
     open,
     failure;
   const operands = [];
+  let boundary = 0,
+    splitOperand = false;
   try {
     // The renderer's command map can split a single token such as qQ
     // into multiple known operators. Validation uses original token boundaries.
@@ -383,6 +386,13 @@ function inspectPdfAInlineImageFilters(
       }
       tokens++;
       const operator = parser.buf1 instanceof Cmd ? parser.buf1.cmd : null;
+      // ISO 32000-1, Table 30: a /Contents array can be divided between
+      // tokens. Keep the original boundaries when identifying AF operands.
+      while (boundaries && boundaries[boundary] <= lexer.previousTokenStart) {
+        boundary++;
+      }
+      const split =
+        !!boundaries && boundaries[boundary] < lexer.previousTokenEnd;
       atImage = operator === "BI";
       if (atImage && operands.length) {
         throw new Error("An inline image cannot have content operands.");
@@ -396,7 +406,7 @@ function inspectPdfAInlineImageFilters(
         if (offset > 0 && !isDelimiter(bytes[offset - 1])) {
           throw new Error("A content operator has no leading token boundary.");
         }
-        onOperator?.(operator, offset, operands);
+        onOperator?.(operator, offset, operands, split || splitOperand);
       }
       const token = parser.getObj();
       if (token instanceof Ref) {
@@ -404,7 +414,9 @@ function inspectPdfAInlineImageFilters(
       }
       if (atImage || token instanceof Cmd) {
         operands.length = 0;
+        splitOperand = false;
       } else {
+        splitOperand ||= split;
         operands.push(token);
       }
     }

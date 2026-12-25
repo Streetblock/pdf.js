@@ -13,7 +13,7 @@
  * limitations under the License.
  */
 
-import { Dict, Name } from "./primitives.js";
+import { Dict, isName, Name } from "./primitives.js";
 import { BaseStream } from "./base_stream.js";
 import { GraphicsStateInspection } from "./pdfa_graphics_state_inspection.js";
 import { UNREADABLE_PDF_A_OBJECT } from "./pdfa_object_inspection.js";
@@ -92,8 +92,10 @@ class PdfAResourceInspection {
     }
   }
 
-  reference(scope, group, name, location) {
-    const key = `${group}/${name.name}`;
+  reference(scope, group, name, location, associatedFiles = false) {
+    // ISO 19005-3 Annex E: /AF /key BDC names an array of file specs.
+    // The same key used by DP or a different BDC tag still requires a Dict.
+    const key = `${associatedFiles ? "AF" : group}/${name.name}`;
     if (scope.referenced.has(key)) {
       return;
     }
@@ -113,7 +115,9 @@ class PdfAResourceInspection {
     }
     if ([resources, category, value].includes(UNREADABLE_PDF_A_OBJECT)) {
       this.note(scope, "unknown", location, `${path} could not be resolved.`);
-    } else if (!isResource(group, value)) {
+    } else if (
+      associatedFiles ? !Array.isArray(value) : !isResource(group, value)
+    ) {
       this.note(
         scope,
         "fail",
@@ -182,7 +186,13 @@ class PdfAResourceInspection {
       (group !== "ColorSpace" ||
         (!DEVICE_COLOR_SPACES.has(name.name) && name.name !== "Pattern"))
     ) {
-      this.reference(scope, group, name, location);
+      this.reference(
+        scope,
+        group,
+        name,
+        location,
+        operator === "BDC" && isName(operands[0], "AF")
+      );
     }
   }
 

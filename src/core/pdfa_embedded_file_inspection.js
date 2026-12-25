@@ -36,8 +36,9 @@ function isAbsent(value) {
 }
 
 class PdfAEmbeddedFileInspection {
-  constructor(xref) {
+  constructor(xref, associatedContent) {
     this.xref = xref;
+    this.associatedContent = associatedContent;
     this.checks = new Map();
     this.files = new Map();
     this.streams = new Set();
@@ -48,6 +49,7 @@ class PdfAEmbeddedFileInspection {
       fileSpecifications: 0,
       streams: 0,
       associations: 0,
+      markedContentAssociations: 0,
       contentPathsUninspected: 0,
     };
   }
@@ -191,13 +193,24 @@ class PdfAEmbeddedFileInspection {
       return;
     }
     const identity = raw instanceof Ref ? raw.toString() : dict.objId || dict;
+    if (ef instanceof Dict && !(raw instanceof Ref) && !dict.objId) {
+      // ISO 32000-1, Table 44 (EF). A direct dictionary cannot serve as
+      // the required indirect reference to the embedded file specification.
+      const detail =
+        "A file specification with /EF must be indirectly referenced.";
+      this.note("PDF-EMBEDDED-FILE", "fail", path, detail);
+      this.note("6.8-4", "fail", path, detail);
+    }
     if (this.files.has(identity)) {
       if (associated) {
-        this.files.get(identity).associated = true;
+        this.files.get(identity).associationPath ??= path;
       }
       return;
     }
-    this.files.set(identity, { path, associated });
+    this.files.set(identity, {
+      path,
+      associationPath: associated ? path : null,
+    });
     if (!(ef instanceof Dict)) {
       this.note(
         "PDF-EMBEDDED-FILE",
@@ -272,7 +285,10 @@ class PdfAEmbeddedFileInspection {
     if (isAbsent(raw)) {
       return;
     }
-    const afPath = `${path}/AF`;
+    this.associationArray(raw, `${path}/AF`);
+  }
+
+  associationArray(raw, afPath, marked = false) {
     const array = this.resolve(raw);
     if (!Array.isArray(array)) {
       if (array === UNREADABLE) {
@@ -293,7 +309,55 @@ class PdfAEmbeddedFileInspection {
         break;
       }
       this.counts.associations++;
+      if (marked) {
+        this.counts.markedContentAssociations++;
+      }
       this.file(array[index], `${afPath}[${index}]`, true, true);
+    }
+  }
+
+  markedContent(dict, path, resources) {
+    // A missing entry means that decoding, tokenization, marked-content
+    // nesting or the use of this resource could not be established.
+    const names = this.associatedContent.get(dict.objId || dict);
+    if (!names) {
+      this.counts.contentPathsUninspected++;
+      return;
+    }
+    if (!names.size) {
+      return;
+    }
+    const scope = this.resolve(resources);
+    if (
+      isAbsent(scope) &&
+      isName(this.resolve(dict.getRaw("Subtype")), "Form")
+    ) {
+      // A legacy Form may depend on the caller's resource dictionary.
+      this.counts.contentPathsUninspected++;
+      return;
+    }
+    const properties =
+      scope instanceof Dict ? this.resolve(scope.getRaw("Properties")) : null;
+    if (scope === UNREADABLE || properties === UNREADABLE) {
+      this.unknown(path, "The marked-content resources could not be read.");
+      return;
+    }
+    if (!(properties instanceof Dict)) {
+      // Missing resources are checked separately by 6.2.2-2.
+      return;
+    }
+    for (const name of names) {
+      if (!this.take(path)) {
+        return;
+      }
+      const raw = properties.getRaw(name);
+      if (!isAbsent(raw)) {
+        this.associationArray(
+          raw,
+          `${path}/Resources/Properties/${name.slice(0, 64)} (AF BDC)`,
+          true
+        );
+      }
     }
   }
 
@@ -414,12 +478,13 @@ class PdfAEmbeddedFileInspection {
     }
   }
 
-  page(raw, path, depth) {
+  page(raw, path, depth, inheritedResources = null) {
     const dict = this.dictionary(raw, path, depth, "page tree");
     if (!dict) {
       return;
     }
     const type = this.resolve(dict.getRaw("Type"));
+    const resources = dict.getRaw("Resources") ?? inheritedResources;
     if (isName(type, "Page")) {
       this.associations(dict, path);
       this.array(
@@ -433,7 +498,7 @@ class PdfAEmbeddedFileInspection {
         !isAbsent(contents) &&
         !(Array.isArray(contents) && !contents.length)
       ) {
-        this.counts.contentPathsUninspected++;
+        this.markedContent(dict, path, resources);
       }
     } else if (isName(type, "Pages")) {
       if (isAbsent(dict.getRaw("Kids"))) {
@@ -443,7 +508,7 @@ class PdfAEmbeddedFileInspection {
         );
       }
       this.array(dict.getRaw("Kids"), `${path}/Kids`, (kid, kidPath) =>
-        this.page(kid, kidPath, depth + 1)
+        this.page(kid, kidPath, depth + 1, resources)
       );
     } else {
       this.unknown(path, "Page type is unreadable or invalid.");
@@ -491,7 +556,7 @@ class PdfAEmbeddedFileInspection {
       this.unknown(path, "A potential XObject association is unreadable.");
       return;
     }
-    const { dict } = stream;
+    const dict = this.streamOwners.get(stream.dict.objId) || stream.dict;
     if (!this.enter("XObject", dict)) {
       return;
     }
@@ -499,7 +564,7 @@ class PdfAEmbeddedFileInspection {
     if (isName(subtype, "Form") || isName(subtype, "Image")) {
       this.associations(dict, path);
       if (isName(subtype, "Form")) {
-        this.counts.contentPathsUninspected++;
+        this.markedContent(dict, path, dict.getRaw("Resources"));
         this.resources(dict.getRaw("Resources"), `${path}/Resources`, depth);
       } else {
         for (const key of ["Mask", "SMask"]) {
@@ -572,8 +637,9 @@ class PdfAEmbeddedFileInspection {
     }
   }
 
-  inspect(trusted) {
-    if (!trusted) {
+  inspect(trusted, fileInventory) {
+    this.streamOwners = fileInventory.streamOwners;
+    if (!trusted || this.xref.encrypt) {
       this.unknown(
         "/Root",
         "Recovered or incomplete cross-references do not establish embedded file evidence."
@@ -600,8 +666,55 @@ class PdfAEmbeddedFileInspection {
     }
     this.page(catalog.getRaw("Pages"), "/Root/Pages", 0);
     this.structure(catalog.getRaw("StructTreeRoot"), "/Root/StructTreeRoot", 0);
-    if (!isAbsent(catalog.getRaw("AcroForm"))) {
+    const form = this.resolve(catalog.getRaw("AcroForm"));
+    if (!isAbsent(form)) {
+      const fields =
+        form instanceof Dict && this.resolve(form.getRaw("Fields"));
+      if (
+        !Array.isArray(fields) ||
+        fields.length ||
+        !isAbsent(form.getRaw("XFA"))
+      ) {
+        this.counts.contentPathsUninspected++;
+      } else {
+        this.resources(form.getRaw("DR"), "/Root/AcroForm/DR", 0);
+      }
+    }
+    // A soft mask, thumbnail or other stream outside the paths above may
+    // carry an association. Its role is not proved by its subtype alone.
+    // Type 3 glyphs also have their own content and resource resolution.
+    if (fileInventory.hasCharProcs) {
       this.counts.contentPathsUninspected++;
+    }
+    for (const [id, dict] of this.streamOwners) {
+      if (this.visited.get("XObject")?.has(dict)) {
+        continue;
+      }
+      if (
+        dict.has("AF") ||
+        (isName(this.resolve(dict.getRaw("Subtype")), "Form") &&
+          this.associatedContent.get(id)?.size !== 0)
+      ) {
+        this.counts.contentPathsUninspected++;
+      }
+    }
+    // Neither the name tree nor a matching filename/stream defines the
+    // complete set of file specifications. Inspect every active /EF owner.
+    if (fileInventory.incomplete) {
+      this.unknown(
+        "/Root",
+        "The active file specification inventory is incomplete."
+      );
+    }
+    for (const { raw, path } of fileInventory.entries) {
+      if (this.visits >= MAX_VISITS) {
+        this.unknown(path, "File specification inventory limit exceeded.");
+        break;
+      }
+      const identity = raw instanceof Ref ? raw.toString() : raw.objId || raw;
+      if (!this.files.has(identity)) {
+        this.file(raw, path, false, false);
+      }
     }
   }
 
@@ -614,12 +727,12 @@ class PdfAEmbeddedFileInspection {
         "No embedded file was found in the inspected paths. Other possible attachment paths remain open."
       );
     }
-    for (const { path, associated } of this.files.values()) {
-      if (associated) {
+    for (const { path, associationPath } of this.files.values()) {
+      if (associationPath) {
         this.note(
           "6.8-4",
           "pass",
-          path,
+          associationPath,
           "An association was found in a permitted /AF location."
         );
       } else if (incompleteAssociation) {
@@ -656,9 +769,14 @@ class PdfAEmbeddedFileInspection {
   }
 }
 
-function inspectPdfAEmbeddedFiles(xref, trusted) {
-  const inspector = new PdfAEmbeddedFileInspection(xref);
-  inspector.inspect(trusted);
+function inspectPdfAEmbeddedFiles(
+  xref,
+  trusted,
+  associatedContent,
+  fileInventory
+) {
+  const inspector = new PdfAEmbeddedFileInspection(xref, associatedContent);
+  inspector.inspect(trusted, fileInventory);
   return inspector.finish();
 }
 

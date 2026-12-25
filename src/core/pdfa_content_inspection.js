@@ -13,7 +13,7 @@
  * limitations under the License.
  */
 
-import { Dict, isName, Ref } from "./primitives.js";
+import { Dict, isName, Name, Ref } from "./primitives.js";
 import {
   EXPLICIT_RESOURCES,
   PdfAResourceInspection,
@@ -57,9 +57,58 @@ const MAX_TOKENS = 250_000;
 
 const absent = value => value === undefined || value === null;
 
+// Record only names from balanced marked-content sequences. The property
+// array lives in the owner's resources, never in the content bytes. Commit
+// the set only after tokenizing all parts, including inline image boundaries.
+class AssociatedContent {
+  depth = 0;
+
+  complete = true;
+
+  names = new Set();
+
+  operator(operator, operands, split) {
+    if (operator === "EMC") {
+      this.depth--;
+      if (split || operands.length || this.depth < 0) {
+        this.complete = false;
+      }
+      return;
+    }
+    if (operator !== "BDC" && operator !== "BMC") {
+      return;
+    }
+    this.depth++;
+    const [tag, property] = operands;
+    if (
+      !(tag instanceof Name) ||
+      operands.length !== (operator === "BDC" ? 2 : 1)
+    ) {
+      this.complete = false;
+    } else if (isName(tag, "AF")) {
+      if (property instanceof Name) {
+        if (!split) {
+          this.names.add(property.name);
+        }
+      } else {
+        this.complete = false;
+      }
+    } else if (
+      operator === "BDC" &&
+      !(property instanceof Name) &&
+      (!(property instanceof Dict) || property.has("AF"))
+    ) {
+      // An inline /AF dictionary is not a named association. In particular
+      // do not interpret an indirect reference inside a content operand.
+      this.complete = false;
+    }
+  }
+}
+
 class PdfAContentInspection {
-  constructor(xref, usedForms, usedGlyphs) {
+  constructor(xref, usedForms, usedGlyphs, associatedContent) {
     this.xref = xref;
+    this.associatedContent = associatedContent;
     this.usedForms = usedForms;
     this.usedGlyphs = usedGlyphs;
     this.xobjects = new PdfAXObjectInspection(this);
@@ -369,6 +418,7 @@ class PdfAContentInspection {
       return;
     }
     const parts = [];
+    let contentOwner = null;
     let length = 0;
     for (const raw of refs) {
       if (this.visits-- <= 0) {
@@ -386,6 +436,7 @@ class PdfAContentInspection {
       }
       const resourceOwner = owner || font || stream.dict;
       const ownerIdentity = resourceOwner.objId || resourceOwner;
+      contentOwner = ownerIdentity;
       if (!resourceScope) {
         const used = font
           ? this.usedGlyphs.get(ownerIdentity)?.has(identity)
@@ -420,12 +471,19 @@ class PdfAContentInspection {
       length += bytes.length;
     }
     if (!length) {
+      if (contentOwner && !font) {
+        this.associatedContent.set(contentOwner, new Set());
+      }
       return;
     }
     const data = parts.length === 1 ? parts[0] : new Uint8Array(length);
+    const boundaries = parts.length > 1 ? [] : null;
     if (parts.length > 1) {
       let offset = 0;
       for (const bytes of parts) {
+        if (offset) {
+          boundaries.push(offset);
+        }
         data.set(bytes, offset);
         offset += bytes.length;
       }
@@ -436,7 +494,9 @@ class PdfAContentInspection {
     // Each content stream has its own graphics-state stack. The parts of a
     // page's /Contents array form one stream, including its q and Q operators.
     let depth = 0;
+    const marked = font ? null : new AssociatedContent();
     const scanned = inspectPdfAInlineImageFilters(data, this.tokens, {
+      boundaries,
       onHexString: token => inspectPdfAHexString(token, noteToken),
       onScalarFinding: noteToken,
       onInlineImage: (dict, offset) => {
@@ -444,7 +504,8 @@ class PdfAContentInspection {
         this.resources.inlineImage(resourceScope, dict, location);
         this.xobjects.inline(resourceScope, dict, location);
       },
-      onOperator: (operator, offset, operands) => {
+      onOperator: (operator, offset, operands, split) => {
+        marked?.operator(operator, operands, split);
         // The non-null entries are the PDF 1.7 operators from Annex A.
         if (!EvaluatorPreprocessor.opMap[operator]) {
           // A010 exempts unreferenced named resources from 6.2.2 while
@@ -485,6 +546,9 @@ class PdfAContentInspection {
       },
     });
     this.tokens -= scanned.tokens;
+    if (scanned.complete && marked?.complete && !marked.depth) {
+      this.associatedContent.set(contentOwner, marked.names);
+    }
     this.counts.inlineImages += scanned.images;
     const { id, status, detail, offset } = scanned.finding;
     this.note(
@@ -504,6 +568,13 @@ class PdfAContentInspection {
 
   async finish(readJpx) {
     const evidence = this.resources.finish();
+    // A reference in an unused named resource does not establish a link
+    // to actual page content. Resolve dependencies before using its names.
+    for (const [owner, names] of this.associatedContent) {
+      if (names.size && !this.resources.used.has(owner)) {
+        this.associatedContent.delete(owner);
+      }
+    }
     this.resources.graphics.finish(this.resources, this.note.bind(this));
     this.xobjects.finish(this.resources);
     if (evidence) {
@@ -537,9 +608,15 @@ function inspectPdfAContent(
   usedForms = new Set(),
   usedGlyphs = new Map(),
   resourceDefaults = [],
-  readJpx
+  readJpx,
+  associatedContent = new Map()
 ) {
-  const inspection = new PdfAContentInspection(xref, usedForms, usedGlyphs);
+  const inspection = new PdfAContentInspection(
+    xref,
+    usedForms,
+    usedGlyphs,
+    associatedContent
+  );
   if (trusted && !xref.encrypt) {
     inspection.visit(xref.trailer.getRaw("Root"), "/Root", 0);
   } else {

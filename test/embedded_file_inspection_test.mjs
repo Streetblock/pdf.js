@@ -599,7 +599,28 @@ test("PDF/A embedded file rules distinguish general associations from catalog-on
     "",
     "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /AF [4 0 R]"
   );
+  const marked = (data, extra = "") => ({
+    missingAF: true,
+    catalogExtras: extra,
+    documentObjects: [
+      [
+        3,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << /Properties << /File 9 0 R >> >> /Contents 8 0 R >>",
+      ],
+      [8, stream(data, "")],
+      [9, "[4 0 R]"],
+    ],
+  });
   const scenarios = [
+    [marked("/AF /File BDC q Q EMC"), [["6.8-4", "pass"]]],
+    [
+      marked("/Span <<>> BDC q Q EMC", "/AcroForm << /Fields [] >>"),
+      [["6.8-4", "fail"]],
+    ],
+    [marked("/AF /File DP"), [["6.8-4", "fail"]]],
+    [marked("% /AF /File BDC EMC\nq Q"), [["6.8-4", "fail"]]],
+    [marked("/AF /File BDC q Q"), [["6.8-4", "unknown"]]],
+    [{ duplicate: true }, [["6.8-4", "fail"]]],
     [
       {},
       [

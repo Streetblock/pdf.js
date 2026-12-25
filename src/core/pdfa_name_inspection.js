@@ -60,6 +60,14 @@ class NameInspection {
     this.objects = new Set();
     this.fonts = new Set();
     this.descriptors = new Map();
+    // Reuse the bounded inventory of effective objects for ISO 19005-3 E.2.
+    // A file specification need not occur in the EmbeddedFiles name tree.
+    this.fileInventory = {
+      entries: [],
+      streamOwners: new Map(),
+      hasCharProcs: false,
+      incomplete: false,
+    };
     this.inventoryError = null;
     this.resourcesSeen = new Set();
     this.patternsSeen = new Set();
@@ -91,6 +99,7 @@ class NameInspection {
   }
 
   incomplete(path, detail) {
+    this.fileInventory.incomplete = true;
     this.note("unknown", path, detail);
     this.noteFlags(path, null, detail);
   }
@@ -554,6 +563,7 @@ class NameInspection {
       raw instanceof Ref &&
       this.xref.getEntry(raw.num)
     ) {
+      this.fileInventory.incomplete = true;
       this.noteFlags(path, null, "An active object could not be inspected.");
     }
     const stream = value instanceof BaseStream;
@@ -569,6 +579,27 @@ class NameInspection {
     const location =
       raw instanceof Ref ? `Objekt ${raw.num} ${raw.gen} R` : path;
     if (object instanceof Dict) {
+      // Streams are not cached by XRef. Keep one dictionary per potential
+      // owner so a direct child cannot reappear as a second file on fetch.
+      if (
+        stream &&
+        object.objId &&
+        (object.has("AF") || object.has("Resources"))
+      ) {
+        this.fileInventory.streamOwners.set(object.objId, object);
+      }
+      if (!stream && object.has("CharProcs")) {
+        this.fileInventory.hasCharProcs = true;
+      }
+      if (!stream && object.has("EF")) {
+        const type = this.resolve(object.getRaw("Type"), location);
+        if (
+          isName(type, "Filespec") ||
+          (absent(type) && (object.has("F") || object.has("UF")))
+        ) {
+          this.fileInventory.entries.push({ raw, path: location });
+        }
+      }
       this.dictionary(object, stream, location, depth);
     }
     const entries = Array.isArray(object)
@@ -622,6 +653,7 @@ function inspectPdfANamesAndFontFlags(xref, trusted) {
   return {
     names: { checks: [inspection.result], counts: inspection.counts },
     fontFlags: inspection.fontFlags,
+    fileInventory: inspection.fileInventory,
     fontInventory: {
       descriptors: inspection.descriptors,
       incomplete: inspection.inventoryError,

@@ -1181,12 +1181,9 @@ class PDFDocument {
       pdfXRef: trusted ? this.xref : null,
     });
     const document = inspectPdfADocument(this.xref, trusted);
-    const { names, fontFlags, fontInventory } = inspectPdfANamesAndFontFlags(
-      this.xref,
-      trusted
-    );
+    const { names, fontFlags, fontInventory, fileInventory } =
+      inspectPdfANamesAndFontFlags(this.xref, trusted);
     const metadata = inspectPdfAMetadata(this.xref, trusted);
-    const embeddedFiles = inspectPdfAEmbeddedFiles(this.xref, trusted);
     const usedGlyphs = new Map();
     const cmaps = {
       builtInCMapCache: this.catalog.builtInCMapCache,
@@ -1203,13 +1200,21 @@ class PDFDocument {
     fonts.checks.push(...fontFlags);
     const { colors, transparency, usedForms, resourceDefaults, readJpx } =
       await inspectPdfAGraphics(this.xref, trusted);
+    const associatedContent = new Map();
     const content = await inspectPdfAContent(
       this.xref,
       trusted,
       usedForms,
       usedGlyphs,
       resourceDefaults,
-      readJpx
+      readJpx,
+      associatedContent
+    );
+    const embeddedFiles = inspectPdfAEmbeddedFiles(
+      this.xref,
+      trusted,
+      associatedContent,
+      fileInventory
     );
     if (!trusted) {
       return {
