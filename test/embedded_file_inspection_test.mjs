@@ -740,6 +740,46 @@ test("PDF/A embedded file rules distinguish general associations from catalog-on
   }
 });
 
+test("PDF/A checks explicit colour selections even without paint", async () => {
+  const tint = "<< /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >>";
+  const spaces = `<< /Spot [/Separation /Ink /DeviceGray ${tint}] >>`;
+  const na = "not-applicable";
+  for (const [ops, rgb, cmyk, gray] of [
+    ["q Q", na, na, na],
+    ["q /Spot CS Q", na, na, "fail"],
+    ["1 0 0 rg 0 1 0 0 k", "fail", "fail", na],
+    ["0.5 SCN", na, na, "fail"],
+    ["/Missing cs", "unknown", "unknown", "unknown"],
+  ]) {
+    const task = getDocument({
+      data: fixture({
+        documentObjects: [
+          [
+            3,
+            `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << /ColorSpace ${spaces} >> /Contents 8 0 R >>`,
+          ],
+          [8, `<< /Length ${ops.length} >>\nstream\n${ops}\nendstream`],
+        ],
+      }),
+      isEvalSupported: false,
+    });
+    try {
+      const doc = await task.promise;
+      const { colors } = await doc.getPdfAFileInspection();
+      assert.deepEqual(
+        [2, 3, 4].map(
+          n => colors.checks.find(c => c.id === "6.2.4.3-" + n)?.status
+        ),
+        [rgb, cmyk, gray],
+        ops
+      );
+      assert.equal(colors.counts.deviceUses, 0);
+    } finally {
+      await task.destroy();
+    }
+  }
+});
+
 test("XMP-only inspection keeps original bytes and skips a malformed name tree", async () => {
   const task = getDocument({
     data: fixture({ compressed: true, cycle: true }),

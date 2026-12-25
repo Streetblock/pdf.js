@@ -243,10 +243,18 @@ class ColorRules {
     }
   }
 
-  unknown(path, detail = "A used colour space could not be resolved.") {
+  unknown(
+    path,
+    detail = "A used colour space could not be resolved.",
+    state = null
+  ) {
     this.deviceN.unknown(path, detail);
     this.separation.unknown(path, detail);
     this.cmyk.unknown(path, detail);
+    if (state && !state.ignoreColors) {
+      this.host.unknown(path, detail);
+      this.host.unknownInheritedDefaults(state.inheritedResources, path);
+    }
   }
 
   async group(owner, resources, path) {
@@ -264,11 +272,29 @@ class ColorRules {
     }
   }
 
-  async device(device, resources, path, depth = 0) {
+  async device(device, resources, path, state = null, depth = 0) {
     const name = device.substitute;
-    const value = this.host.resource(resources, "ColorSpace", name);
+    // TechNote 0010 A011/A015: an explicit selection already needs
+    // calibration. Keep the paint-dependent overprint check separate.
+    const value =
+      state && !state.ignoreColors
+        ? await this.host.checkDevice(
+            device,
+            resources,
+            state.inheritedResources,
+            path
+          )
+        : this.host.resource(resources, "ColorSpace", name);
     if (!absent(value)) {
-      const cmyk = await this.use(value, resources, at(path, name), depth + 1);
+      // This is a substitution, not a new selection. Keep the same depth
+      // budget even for a malformed default referring to itself.
+      const cmyk = await this.use(
+        value,
+        resources,
+        at(path, name),
+        null,
+        depth + 1
+      );
       if (cmyk && device.signature !== "CMYK") {
         this.cmyk.unknown(
           path,
@@ -283,12 +309,16 @@ class ColorRules {
 
   // Return true for a CMYK paint source. A CMYK profile nested in
   // an alternate or a blending space alone is not a CMYK paint.
-  async use(raw, resources, path, depth = 0) {
+  async use(raw, resources, path, state = null, depth = 0) {
+    const host = this.host;
     if (--this.remaining < 0 || depth > MAX_DEPTH) {
-      this.unknown(path, "The colour space traversal limit was reached.");
+      this.unknown(
+        path,
+        "The colour space traversal limit was reached.",
+        state
+      );
       return false;
     }
-    const host = this.host;
     const space = host.resolve(raw);
     if (space instanceof Name) {
       if (space.name === "Pattern") {
@@ -296,23 +326,26 @@ class ColorRules {
       }
       const device = DEVICES.get(space.name);
       if (device) {
-        return this.device(device, resources, path, depth);
+        return this.device(device, resources, path, state, depth);
       }
       const target = host.resource(resources, "ColorSpace", space.name);
       return this.use(
         target,
         resources,
         at(path, escapePDFName(space.name.slice(0, 127))),
+        state,
         depth + 1
       );
     }
     if (!Array.isArray(space)) {
-      this.unknown(path);
+      this.unknown(path, undefined, state);
       return false;
     }
     const type = host.resolve(space[0]);
+    // ISO 19005-3, 6.2.4.4 and 6.2.4.5 also cover alternate spaces,
+    // colourants and the bases of Indexed and Pattern spaces.
     const nested = (value, key) =>
-      this.use(value, resources, at(path, key), depth + 1);
+      this.use(value, resources, at(path, key), state, depth + 1);
     switch (type?.name) {
       case "CalRGB":
       case "CalGray":
@@ -364,7 +397,7 @@ class ColorRules {
           break;
         }
         if (!(attributes instanceof Dict)) {
-          this.unknown(at(path, "Attributes"));
+          this.unknown(at(path, "Attributes"), undefined, state);
           break;
         }
         const process = host.get(attributes, "Process");
@@ -384,12 +417,12 @@ class ColorRules {
             }
           }
         } else if (!absent(colorants)) {
-          this.unknown(at(path, "Colorants"));
+          this.unknown(at(path, "Colorants"), undefined, state);
         }
         break;
       }
       default:
-        this.unknown(path);
+        this.unknown(path, undefined, state);
     }
     return false;
   }
@@ -956,14 +989,23 @@ class ColorInspection {
       resources,
       inheritedResources: selectionResources = inheritedResources,
     } = space;
+    const raw = await this.checkDevice(
+      device,
+      resources,
+      selectionResources,
+      path
+    );
+    if (!absent(raw)) {
+      await this.colorRules.use(raw, resources, at(path, device.substitute));
+    }
+  }
+
+  async checkDevice(device, resources, selectionResources, path) {
     this.checkInheritedDefault(device, selectionResources, path);
     const raw = this.resource(resources, "ColorSpace", device.substitute);
     const alternative = absent(raw)
       ? null
       : await this.color(raw, resources, at(path, device.substitute));
-    if (!absent(raw)) {
-      await this.colorRules.use(raw, resources, at(path, device.substitute));
-    }
     const hasDefault =
       !alternative?.forbiddenDefault &&
       alternative?.components === device.components;
@@ -984,9 +1026,10 @@ class ColorInspection {
         device.id,
         "fail",
         path,
-        "Painting uses an uncalibrated device color without a suitable default or PDF/A output profile."
+        "A device color was specified without a suitable default or PDF/A output profile."
       );
     }
+    return raw;
   }
 
   async composite(state, kind, path, depth, ownMask = false) {
@@ -1239,13 +1282,15 @@ class ColorInspection {
           state = stack.pop();
         } else if (Object.hasOwn(SHORTCUTS, op)) {
           const kind = op === op.toUpperCase() ? "stroke" : "fill";
+          const valid = args.every(Number.isFinite);
           const cmyk = await this.colorRules.device(
             DEVICES.get(SHORTCUTS[op]),
             resources,
-            location
+            location,
+            valid ? state : null
           );
-          const valid = args.every(Number.isFinite);
           if (!valid) {
+            this.unknown(location, "The device colour operands are invalid.");
             this.colorRules.unknown(
               location,
               "The device colour operands are invalid."
@@ -1264,7 +1309,8 @@ class ColorInspection {
           state[kind + "CMYK"] = await this.colorRules.use(
             args[0] instanceof Name ? args[0] : UNKNOWN,
             resources,
-            location
+            location,
+            state
           );
           const color = await this.color(args[0], resources, location);
           state[kind] = color?.device
@@ -1278,6 +1324,27 @@ class ColorInspection {
             location,
             "Pattern content is outside this inspection."
           );
+        } else if (["sc", "SC", "scn", "SCN"].includes(op)) {
+          // Other spaces have already been checked by cs/CS or a shortcut.
+          // The initial DeviceGray is implicit until a value is set or painted.
+          const color = state[op[0] === "s" ? "fill" : "stroke"];
+          if (color?.initial && !state.ignoreColors) {
+            if (args.length === 1 && Number.isFinite(args[0])) {
+              await this.checkDevice(
+                color.device,
+                color.resources,
+                color.inheritedResources,
+                location
+              );
+            } else {
+              this.note(
+                color.device.id,
+                "unknown",
+                location,
+                "Invalid operands for the initial DeviceGray."
+              );
+            }
+          }
         } else if (["m", "l", "c", "v", "y", "re"].includes(op)) {
           hasPath = true;
         } else if (op === "n" || FILL.has(op) || STROKE.has(op)) {
@@ -1526,6 +1593,7 @@ class ColorInspection {
     inheritedResources = null
   ) {
     const gray = {
+      initial: true,
       device: DEVICES.get("DeviceGray"),
       resources,
       inheritedResources,
