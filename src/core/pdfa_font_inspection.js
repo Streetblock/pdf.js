@@ -116,8 +116,15 @@ const CID_SYSTEM = "6.2.11.3.1-1";
 const CID_LIMIT = "6.1.13-10";
 const CMAP_EMBEDDED = "6.2.11.3.3-1";
 const CMAP_WMODE = "6.2.11.3.3-2";
+const WMODE_DOMAIN = "PDF-CMAP-WMODE";
 const CMAP_REFERENCE = "6.2.11.3.3-3";
-const CID_RULES = [CID_SYSTEM, CMAP_EMBEDDED, CMAP_WMODE, CMAP_REFERENCE];
+const CID_RULES = [
+  CID_SYSTEM,
+  CMAP_EMBEDDED,
+  CMAP_WMODE,
+  WMODE_DOMAIN,
+  CMAP_REFERENCE,
+];
 const EMBEDDED = "6.2.11.4.1-1";
 const REPERTOIRE = "PDF-FONT-REPERTOIRE";
 const GLYPH = "6.2.11.4.1-2";
@@ -954,8 +961,32 @@ class PdfAFontInspection {
     }
 
     const { dict } = encoding;
-    const wmode = checkPdfACMapWMode(encodingMap, this.field(dict, "WMode"));
-    this.note(CMAP_WMODE, wmode.status, path + "/Encoding/WMode", wmode.detail);
+    const { domain, agreement } = checkPdfACMapWMode(
+      encodingMap,
+      this.field(dict, "WMode")
+    );
+    this.note(
+      CMAP_WMODE,
+      agreement,
+      path + "/Encoding/WMode",
+      {
+        pass: "The Encoding CMap dictionary and stream agree on WMode.",
+        fail: "The dictionary must specify the same integer WMode as the embedded CMap.",
+        unknown:
+          "The original Encoding CMap writing modes could not be compared.",
+      }[agreement]
+    );
+    this.note(
+      WMODE_DOMAIN,
+      domain,
+      path + "/Encoding/WMode",
+      {
+        pass: "Both writing modes are in the permitted range.",
+        fail: "The Encoding CMap writing mode must be 0 (horizontal) or 1 (vertical).",
+        unknown:
+          "The range of the original WMode values could not be confirmed.",
+      }[domain]
+    );
     const external = this.field(dict, "F");
     const verified =
       absent(external) &&

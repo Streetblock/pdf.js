@@ -530,27 +530,31 @@ function inspectPdfAEncodingCMap(bytes, parent = null, parentName = null) {
   };
 }
 
-// ISO 32000-1, Table 120. An omitted WMode defaults to horizontal
-// writing. Compare the embedded Encoding with its own dictionary only.
+// ISO 32000-1 Table 120 restricts WMode to 0 or 1. PDF/A-3 6.2.11.3.3
+// separately requires the two integers to agree. A missing dictionary
+// entry defaults to horizontal. An unreadable reference does not.
 function checkPdfACMapWMode(map, dictionaryMode) {
   const mode = dictionaryMode ?? 0;
-  if (typeof mode === "symbol" || !Number.isInteger(map?.writingMode)) {
-    return {
-      status: "unknown",
-      detail: "The original Encoding CMap writing modes could not be compared.",
-    };
+  const stream = map?.writingMode;
+  const knownDictionary = typeof mode !== "symbol";
+  const knownStream = Number.isInteger(stream);
+  const invalid =
+    (knownDictionary && mode !== 0 && mode !== 1) ||
+    (knownStream && stream !== 0 && stream !== 1);
+  let domain = "unknown";
+  if (invalid) {
+    domain = "fail";
+  } else if (knownDictionary && knownStream) {
+    domain = "pass";
   }
-  if ((mode !== 0 && mode !== 1) || mode !== map.writingMode) {
-    return {
-      status: "fail",
-      detail:
-        "The Encoding CMap dictionary and stream must have the same WMode (0 or 1).",
-    };
+  // Avoid asserting equality after loss of integer precision.
+  let agreement = "unknown";
+  if (knownDictionary && !Number.isInteger(mode)) {
+    agreement = "fail";
+  } else if (Number.isSafeInteger(mode) && Number.isSafeInteger(stream)) {
+    agreement = mode === stream ? "pass" : "fail";
   }
-  return {
-    status: "pass",
-    detail: `The Encoding CMap dictionary and stream agree on WMode ${mode}.`,
-  };
+  return { domain, agreement };
 }
 
 // The packed reader preserves the encoded source width. The general CMap
