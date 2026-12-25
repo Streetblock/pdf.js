@@ -39,7 +39,7 @@ import {
 } from "./pdfa_width_inspection.js";
 import {
   checkPdfACMapWMode,
-  readPdfAEncodingCMap,
+  inspectPdfAEncodingCMap,
   readPdfANamedEncodingCMap,
 } from "./pdfa_encoding_inspection.js";
 import {
@@ -113,6 +113,7 @@ const DICTIONARY_RULES = [
   ...SUBSET_RULES,
 ];
 const CID_SYSTEM = "6.2.11.3.1-1";
+const CID_LIMIT = "6.1.13-10";
 const CMAP_EMBEDDED = "6.2.11.3.3-1";
 const CMAP_WMODE = "6.2.11.3.3-2";
 const CMAP_REFERENCE = "6.2.11.3.3-3";
@@ -184,6 +185,7 @@ class PdfAFontInspection {
     this.unicodeStreams = { decoded: new Map(), remaining: UNICODE_BYTES };
     this.unicodeMaps = new Map();
     this.encodingMaps = new Map();
+    this.fontEncodings = new Map();
     this.namedEncodingMaps = new Map();
     this.cidUnicodeTables = new Map();
     this.type1Budget = { remaining: MAX_TYPE1_OPERATIONS };
@@ -199,7 +201,7 @@ class PdfAFontInspection {
     this.fonts = new Map();
     this.checkedDictionaries = new Set();
     this.cidLimit = new PdfARuleApplicability(
-      ["6.1.13-10"],
+      [CID_LIMIT],
       "No embedded encoding CMap was used by a Type 0 font."
     );
     this.visits = 0;
@@ -771,7 +773,25 @@ class PdfAFontInspection {
     return this.cidUnicodeTables.get(ordering);
   }
 
-  async cmap(stream, parse, cache, ancestors = new Set()) {
+  supportedEncodingParams(stream) {
+    if (!absent(this.field(stream.dict, "DP"))) {
+      return false;
+    }
+    let params = this.field(stream.dict, "DecodeParms");
+    if (Array.isArray(params) && params.length === 1) {
+      params = this.resolve(params[0]);
+    }
+    if (absent(params)) {
+      return true;
+    }
+    if (!(stream instanceof FlateStream) || !(params instanceof Dict)) {
+      return false;
+    }
+    const predictor = this.field(params, "Predictor");
+    return absent(predictor) || predictor === 1;
+  }
+
+  async cmap(stream, encodingPath = null, ancestors = new Set()) {
     if (
       !(stream instanceof BaseStream) ||
       !(stream.dict instanceof Dict) ||
@@ -785,41 +805,45 @@ class PdfAFontInspection {
     if (ancestors.has(identity)) {
       return null;
     }
+    const isEncoding = encodingPath !== null;
+    const cache = isEncoding ? this.encodingMaps : this.unicodeMaps;
     if (cache.has(identity)) {
       const cached = cache.get(identity);
       return cached && ancestors.size + cached.depth <= MAX_USE_CMAP_DEPTH
         ? cached
         : null;
     }
-    const isEncoding = parse === readPdfAEncodingCMap;
     const parentStream = this.field(stream.dict, "UseCMap");
     let parent = null;
     let parentName = null;
     if (parentStream instanceof Name && isEncoding) {
       const { name } = parentStream;
       const map = await this.namedEncoding(name);
-      if (!map || ancestors.size >= MAX_USE_CMAP_DEPTH) {
-        return null;
+      if (map && ancestors.size < MAX_USE_CMAP_DEPTH) {
+        parent = { map, depth: 0 };
       }
-      parent = { map, depth: 0 };
       parentName = name;
     } else if (!absent(parentStream)) {
       ancestors.add(identity);
-      parent = await this.cmap(parentStream, parse, cache, ancestors);
-      if (!parent) {
-        return null;
-      }
-      const name = resolvePdfAObject(
-        this.xref,
-        parentStream.dict.getRaw("CMapName")
+      parent = await this.cmap(
+        parentStream,
+        isEncoding ? encodingPath + "/UseCMap" : null,
+        ancestors
       );
-      if (name instanceof Name) {
-        parentName = name.name;
-      } else if (!absent(name)) {
-        return null;
+      if (parent) {
+        const name = resolvePdfAObject(
+          this.xref,
+          parentStream.dict.getRaw("CMapName")
+        );
+        if (name instanceof Name) {
+          parentName = name.name;
+        } else if (!absent(name)) {
+          parent = null;
+        }
       }
     }
-    if (cache.size >= MAX_VISITS) {
+    const missingParent = !absent(parentStream) && !parent;
+    if (cache.size >= MAX_VISITS || (!isEncoding && missingParent)) {
       return null;
     }
 
@@ -827,8 +851,21 @@ class PdfAFontInspection {
     // inspect unfiltered or verified Flate data under the CMap byte budget.
     const bytes =
       this.usesSupportedFilter(stream) &&
+      (!isEncoding || this.supportedEncodingParams(stream)) &&
       (await this.bytes(stream, this.unicodeStreams));
-    const map = bytes && parse(bytes, parent?.map, parentName);
+    let map;
+    if (bytes && isEncoding) {
+      const finding = inspectPdfAEncodingCMap(bytes, parent?.map, parentName);
+      this.note(CID_LIMIT, finding.status, encodingPath, finding.detail);
+      if (missingParent) {
+        // The failure to resolve a base can depend on the traversal path.
+        // Do not cache it for a later, shallower use of this stream.
+        return null;
+      }
+      map = finding.map;
+    } else if (bytes) {
+      map = readPdfAUnicodeMap(bytes, parent?.map, parentName);
+    }
     const result = map ? { map, depth: parent ? parent.depth + 1 : 0 } : null;
     if (result && isEncoding) {
       const system = this.cidSystemInfo(stream.dict);
@@ -861,11 +898,7 @@ class PdfAFontInspection {
     if (absent(stream)) {
       return { map: null, needsExplicitMap };
     }
-    const result = await this.cmap(
-      stream,
-      readPdfAUnicodeMap,
-      this.unicodeMaps
-    );
+    const result = await this.cmap(stream);
     if (
       !result ||
       (width && result.map.codespaces.some(space => space.length !== width))
@@ -1132,19 +1165,29 @@ class PdfAFontInspection {
     // CMapFile here is the embedded character-code-to-CID program. Neither
     // /ToUnicode nor a named /Encoding (including Identity-H/V) supplies one.
     // Detect the stream even if decoding it or resolving the CIDFont fails.
-    if (!descendant && composite && !this.cidLimit.occurrence) {
+    if (!descendant && composite && !this.fontEncodings.has(font)) {
       const encoding = this.field(font, "Encoding");
+      const location = path + "/Encoding";
+      let result = null;
       if (encoding instanceof BaseStream) {
         this.cidLimit.present(
-          path + "/Encoding",
+          location,
           "A used Type 0 font selects an embedded encoding CMap."
         );
+        result = await this.cmap(encoding, location);
+        if (!result) {
+          this.cidLimit.unknown(
+            location,
+            "The Encoding CMap or its base could not be fully inspected."
+          );
+        }
       } else if (!(encoding instanceof Name)) {
         this.cidLimit.unknown(
-          path + "/Encoding",
+          location,
           "The Type 0 encoding could not be identified."
         );
       }
+      this.fontEncodings.set(font, result);
     } else if (!descendant && !correctRole) {
       this.cidLimit.unknown(
         path + "/Subtype",
@@ -1261,11 +1304,7 @@ class PdfAFontInspection {
       if (!identity && encoding instanceof Name) {
         encodingMap = await this.namedEncoding(encoding.name);
       } else if (encoding instanceof BaseStream) {
-        const result = await this.cmap(
-          encoding,
-          readPdfAEncodingCMap,
-          this.encodingMaps
-        );
+        const result = this.fontEncodings.get(font);
         encodingMap = result?.map ?? null;
         encodingSystem = result?.cidSystem ?? null;
         cidDeclarationUnverified = result?.cidDeclarationUnverified ?? false;
@@ -2368,6 +2407,16 @@ class PdfAFontInspection {
   }
 
   finish() {
+    const [scope] = this.cidLimit.checks();
+    const finding = this.checks.get(CID_LIMIT);
+    if (this.cidLimit.occurrence && finding) {
+      // One overrun suffices. A pass requires all uses and bases to be known.
+      if (this.cidLimit.incomplete && finding.status === "pass") {
+        Object.assign(scope, this.cidLimit.incomplete);
+      } else {
+        Object.assign(scope, finding);
+      }
+    }
     return {
       checks: [
         ...[...ALL_RULES, REPERTOIRE].map(
@@ -2379,7 +2428,7 @@ class PdfAFontInspection {
               detail: "No applicable shown text in the inspected content.",
             }
         ),
-        ...this.cidLimit.checks(),
+        scope,
       ],
       counts: this.counts,
     };

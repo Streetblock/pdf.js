@@ -31,6 +31,19 @@ const CMAP_SECTIONS = new Set([
   "beginnotdefchar",
   "beginnotdefrange",
 ]);
+// Literal metadata and the customary dictionary scaffolding inside
+// begincmap. Other executable names may introduce dynamic mappings.
+const CMAP_OPERATORS = new Set([
+  "def",
+  "dict",
+  "dup",
+  "readonly",
+  "currentdict",
+  "usefont",
+  "true",
+  "false",
+  "null",
+]);
 
 function tokenizeCMap(bytes) {
   const text = bytesToString(bytes);
@@ -256,7 +269,33 @@ function readCMapCidSystemInfo(tokens, start, end) {
     : null;
 }
 
-function readPdfAEncodingCMap(bytes, parent = null, parentName = null) {
+// A PostScript integer may have a leading plus or use radix#digits. Never
+// truncate a destination or the end of a range to a signed 32-bit value.
+function readCid(token) {
+  if (/^\+?\d+$/.test(token)) {
+    // Even a decimal outside the exact numeric range unambiguously
+    // exceeds MAX_CID. Never print an inexact value as the measured CID.
+    return Number(token);
+  }
+  const radix = /^(\d{1,2})#([\da-z]+)$/i.exec(token);
+  const base = Number(radix?.[1]);
+  if (!radix || base < 2 || base > 36) {
+    return null;
+  }
+  let value = 0;
+  for (const digit of radix[2]) {
+    const n = parseInt(digit, 36);
+    value = value * base + n;
+    // Radix integers are bit patterns. Do not treat a negative value
+    // (high bit set) as an oversized positive CID.
+    if (n >= base || value > 0x7fffffff) {
+      return null;
+    }
+  }
+  return value;
+}
+
+function parseEncoding(bytes, parent, parentName, bounds) {
   const tokens = tokenizeCMap(bytes);
   const start = tokens?.indexOf("begincmap") ?? -1;
   const end = tokens?.indexOf("endcmap") ?? -1;
@@ -276,6 +315,8 @@ function readPdfAEncodingCMap(bytes, parent = null, parentName = null) {
   let writingMode;
   let dictionaryDepth = 0;
   let usesParent = false;
+  let validBase = true;
+  let usable = true;
   let seenSection = false;
   let seenMapping = false;
   for (let i = start + 1; i < end; i++) {
@@ -289,7 +330,9 @@ function readPdfAEncodingCMap(bytes, parent = null, parentName = null) {
     } else if (token === "begin" && !literalEnds.length) {
       dictionaryDepth++;
     } else if (token === "end" && !literalEnds.length) {
-      dictionaryDepth--;
+      if (--dictionaryDepth < 0) {
+        return null;
+      }
     } else if (token === "/WMode" && !literalEnds.length && !dictionaryDepth) {
       // Only a unique literal assignment is evidence. Dynamic definitions
       // and duplicates leave the comparison open without losing the map.
@@ -313,17 +356,15 @@ function readPdfAEncodingCMap(bytes, parent = null, parentName = null) {
       name = declared;
     } else if (token === "usecmap") {
       const base = readCMapName(tokens[i - 1]);
-      if (
-        literalEnds.length ||
-        usesParent ||
-        seenSection ||
-        !parent ||
-        !base ||
-        base !== (parent.name ?? parentName) ||
-        (parentName !== null && base !== parentName)
-      ) {
+      if (literalEnds.length || usesParent || seenSection || !base) {
         return null;
       }
+      // Even if inheritance is broken, a complete local section can
+      // independently prove the presence of a prohibited literal CID.
+      validBase =
+        !!parent &&
+        base === (parent.name ?? parentName) &&
+        (parentName === null || base === parentName);
       usesParent = true;
     } else if (
       /^(?:begin|end)(?:codespacerange|bfchar|bfrange|cidchar|cidrange|notdef|rearrangedfont|usematrix)/.test(
@@ -333,6 +374,7 @@ function readPdfAEncodingCMap(bytes, parent = null, parentName = null) {
       const codespace = token === "begincodespacerange";
       if (
         literalEnds.length ||
+        dictionaryDepth ||
         !CMAP_SECTIONS.has(token) ||
         (codespace && (usesParent || seenMapping))
       ) {
@@ -346,6 +388,8 @@ function readPdfAEncodingCMap(bytes, parent = null, parentName = null) {
         return null;
       }
       const range = codespace || token.endsWith("range");
+      let lower = -1,
+        upper = -1;
       for (let row = 0; row < rows; row++) {
         const low = tokens[at++];
         const space = readCMapRange(low, range ? tokens[at++] : low);
@@ -361,20 +405,32 @@ function readPdfAEncodingCMap(bytes, parent = null, parentName = null) {
           }
           codespaces.push(space);
         } else {
-          const cid = /^\d+$/.test(tokens[at]) ? Number(tokens[at]) : -1;
-          at++;
-          const effective = parent?.codespaces ?? codespaces;
-          const covered = effective.some(
-            boundary =>
-              boundary.length === space.length &&
-              codeInCMapRange(space.low, boundary) &&
-              codeInCMapRange(space.high, boundary)
-          );
-          const notdef = token.startsWith("beginnotdef");
-          const lastCid = notdef ? cid : cid + sourceOffset(space.high, space);
-          if (!covered || cid < 0 || lastCid > MAX_CID) {
+          const cid = readCid(tokens[at++]);
+          if (cid === null) {
             return null;
           }
+          const effective = parent?.codespaces ?? codespaces;
+          const covered =
+            validBase &&
+            effective.some(
+              boundary =>
+                boundary.length === space.length &&
+                codeInCMapRange(space.low, boundary) &&
+                codeInCMapRange(space.high, boundary)
+            );
+          const notdef = token.startsWith("beginnotdef");
+          // Adobe TN 5014, pp. 73–76: notdefrange has a constant target.
+          // For cidrange across byte boundaries, the rectangular and
+          // linear readings may disagree (PDF Association issue 838).
+          // Compute both bounds without expanding any range. Outside the
+          // declared codespace only the literal CID is conclusive.
+          const increment = !notdef && covered;
+          const lastCid =
+            cid + (increment ? sourceOffset(space.high, space) : 0);
+          const linear = cid + (increment ? space.high - space.low : 0);
+          lower = Math.max(lower, lastCid);
+          upper = Math.max(upper, linear);
+          usable &&= covered && lastCid <= MAX_CID;
           // notdef mappings are a glyph fallback, not an original code-to-CID
           // binding for Unicode inference.
           if (!notdef) {
@@ -385,13 +441,27 @@ function readPdfAEncodingCMap(bytes, parent = null, parentName = null) {
       if (at >= end || tokens[at] !== `end${token.slice(5)}`) {
         return null;
       }
+      // Commit evidence only from complete sections. Later overrides
+      // change lookup precedence, not what the file contains.
+      bounds.lower = Math.max(bounds.lower, lower);
+      bounds.upper = Math.max(bounds.upper, upper);
       i = at;
-    } else if (token === "usefont" && tokens[i - 1] !== "0") {
-      return null;
+    } else if (token === "usefont") {
+      if (tokens[i - 1] !== "0") {
+        return null;
+      }
+    } else if (
+      !CMAP_OPERATORS.has(token) &&
+      !/^[/(<]/.test(token) &&
+      !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/.test(token)
+    ) {
+      bounds.complete = false;
     }
   }
   const effective = parent?.codespaces ?? codespaces;
   if (
+    !validBase ||
+    !usable ||
     !effective.length ||
     literalEnds.length ||
     (parent &&
@@ -418,9 +488,46 @@ function readPdfAEncodingCMap(bytes, parent = null, parentName = null) {
   lookup.declaredCidSystem = declaredCidSystem;
   if (dictionaryDepth) {
     writingMode = null;
+    bounds.complete = false;
   }
   lookup.writingMode = writingMode === undefined ? 0 : writingMode;
   return lookup;
+}
+
+// Keep validation separate from glyph lookup: a CMap with an excessive CID
+// must never supply a mapping for rendering, width or Unicode checks.
+function inspectPdfAEncodingCMap(bytes, parent = null, parentName = null) {
+  const bounds = { lower: -1, upper: -1, complete: true };
+  const map = parseEncoding(bytes, parent, parentName, bounds);
+  const { lower, upper } = bounds;
+  if (lower > MAX_CID) {
+    const value = Number.isSafeInteger(lower)
+      ? `at least ${lower}`
+      : "above 65535";
+    return {
+      map: null,
+      status: "fail",
+      detail: `The Encoding CMap contains a CID ${value} (limit 65535).`,
+    };
+  }
+  if (!map || !bounds.complete || upper > MAX_CID) {
+    return {
+      map,
+      status: "unknown",
+      detail:
+        map && bounds.complete
+          ? `The maximum CID may range from ${lower} to ${upper} across byte boundaries.`
+          : "The CID mappings could not be fully established.",
+    };
+  }
+  return {
+    map,
+    status: "pass",
+    detail:
+      upper < 0
+        ? "No local CID mappings exceed 65535."
+        : `The local CID values are at most ${upper} (limit 65535).`,
+  };
 }
 
 // ISO 32000-1, Table 120. An omitted WMode defaults to horizontal
@@ -548,10 +655,10 @@ export {
   checkPdfACMapWMode,
   cmapRangesOverlap,
   codeInCMapRange,
+  inspectPdfAEncodingCMap,
   readCMapCode,
   readCMapName,
   readCMapRange,
-  readPdfAEncodingCMap,
   readPdfANamedEncodingCMap,
   tokenizeCMap,
 };
