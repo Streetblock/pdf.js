@@ -19,8 +19,10 @@ import {
   inspectJpxAlpha,
   inspectJpxCodestream,
 } from "../../packages/pdfa-validator/index.js";
+import { AsciiHexStream } from "./ascii_hex_stream.js";
 import { BaseStream } from "./base_stream.js";
 import { FlateStream } from "./flate_stream.js";
+import { isWhite } from "./pdfa_raw_syntax.js";
 import { JpxStream } from "./jpx_stream.js";
 import { Stream } from "./stream.js";
 
@@ -65,6 +67,48 @@ const EXCLUDED_SPACES = new Set([
   "DeviceN",
 ]);
 const absent = value => value === undefined || value === null;
+
+// Unlike the rendering decoder, do not discard invalid digits, accept
+// missing EOD, or ignore extra data after the terminator (ISO 32000-1, 7.4.2).
+function strictAsciiHex(bytes) {
+  if (!bytes) {
+    return null;
+  }
+  const output = new Uint8Array(Math.ceil(bytes.length / 2));
+  let high = -1,
+    length = 0,
+    ended = false;
+  for (const byte of bytes) {
+    if (isWhite(byte)) {
+      continue;
+    }
+    if (ended) {
+      return null;
+    }
+    if (byte === 0x3e) {
+      ended = true;
+      if (high !== -1) {
+        output[length++] = high << 4;
+      }
+      continue;
+    }
+    let digit;
+    if (byte >= 0x30 && byte <= 0x39) {
+      digit = byte - 0x30;
+    } else if ((byte | 32) >= 0x61 && (byte | 32) <= 0x66) {
+      digit = (byte | 32) - 0x61 + 10;
+    } else {
+      return null;
+    }
+    if (high < 0) {
+      high = digit;
+    } else {
+      output[length++] = (high << 4) | digit;
+      high = -1;
+    }
+  }
+  return ended ? output.subarray(0, length) : null;
+}
 
 class TransparencyInspection {
   constructor(host, unknown) {
@@ -891,11 +935,25 @@ class TransparencyInspection {
   }
 
   async jpxEvidence(source, filters) {
-    if (!this.jpxResults.has(source)) {
+    // Resolving an indirect stream twice can produce two stream instances.
+    // The alpha, codestream and PDF/A checks must share the same bounded read.
+    const key = source.dict.objId || source;
+    if (!this.jpxResults.has(key)) {
       const bytes = await this.jpxBytes(source, filters);
-      this.jpxResults.set(source, { bytes });
+      this.jpxResults.set(key, { bytes });
     }
-    return this.jpxResults.get(source);
+    return this.jpxResults.get(key);
+  }
+
+  async readJpx(source) {
+    const filters = this.jpxFilters(source.dict);
+    if (
+      !(source instanceof JpxStream) ||
+      !isName(filters?.at(-1), "JPXDecode")
+    ) {
+      return null;
+    }
+    return (await this.jpxEvidence(source, filters)).bytes;
   }
 
   async codestream(dict, source, path) {
@@ -1043,8 +1101,38 @@ class TransparencyInspection {
       return null;
     }
     const inner = source.stream;
+    let parameters = host.get(dict, "DecodeParms");
+    if (Array.isArray(parameters)) {
+      if (parameters.length !== filters.length) {
+        return null;
+      }
+      parameters = parameters.map(raw => host.resolve(raw));
+    } else if (absent(parameters)) {
+      parameters = [];
+    } else if (filters.length === 1) {
+      parameters = [parameters];
+    } else {
+      return null;
+    }
+    // JPXDecode takes no decoding parameters. Do not rely on PDF.js
+    // silently ignoring unrelated keys or an unreadable reference.
+    const last = parameters.at(-1);
+    if (!absent(last) && (!(last instanceof Dict) || last.size)) {
+      return null;
+    }
     if (filters.length === 1) {
       return inner instanceof Stream ? host.bytes(inner) : null;
+    }
+    const first = parameters[0];
+    if (isName(filters[0], "ASCIIHexDecode")) {
+      if (
+        !(inner instanceof AsciiHexStream) ||
+        !(inner.stream instanceof Stream) ||
+        (!absent(first) && (!(first instanceof Dict) || first.size))
+      ) {
+        return null;
+      }
+      return strictAsciiHex(await host.bytes(inner.stream));
     }
     if (
       !(isName(filters[0], "FlateDecode") || isName(filters[0], "Fl")) ||
@@ -1052,16 +1140,11 @@ class TransparencyInspection {
     ) {
       return null;
     }
-    let parameters = host.get(dict, "DecodeParms");
-    if (Array.isArray(parameters)) {
-      parameters =
-        parameters.length <= 2 ? host.resolve(parameters[0]) : this.unresolved;
-    }
-    if (!absent(parameters)) {
-      if (!(parameters instanceof Dict)) {
+    if (!absent(first)) {
+      if (!(first instanceof Dict)) {
         return null;
       }
-      const predictor = host.get(parameters, "Predictor");
+      const predictor = host.get(first, "Predictor");
       if (!absent(predictor) && predictor !== 1) {
         return null;
       }

@@ -1201,14 +1201,15 @@ class PDFDocument {
       fontInventory
     );
     fonts.checks.push(...fontFlags);
-    const { colors, transparency, usedForms, resourceDefaults } =
+    const { colors, transparency, usedForms, resourceDefaults, readJpx } =
       await inspectPdfAGraphics(this.xref, trusted);
-    const content = inspectPdfAContent(
+    const content = await inspectPdfAContent(
       this.xref,
       trusted,
       usedForms,
       usedGlyphs,
-      resourceDefaults
+      resourceDefaults,
+      readJpx
     );
     if (!trusted) {
       return {

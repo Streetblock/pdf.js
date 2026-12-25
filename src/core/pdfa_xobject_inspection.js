@@ -15,7 +15,7 @@
 
 import { Dict, isName, Name, Ref } from "./primitives.js";
 import { BaseStream } from "./base_stream.js";
-import { PdfARuleApplicability } from "./pdfa_rule_applicability.js";
+import { PdfAJpxInspection } from "./pdfa_jpx_inspection.js";
 import { renderingIntentStatus } from "./pdfa_graphics_state_inspection.js";
 import { UNREADABLE_PDF_A_OBJECT as UNKNOWN } from "./pdfa_object_inspection.js";
 
@@ -31,13 +31,6 @@ const ALTERNATES = "6.2.8-1",
 const IMAGE_RULES = [ALTERNATES, OPI, INTERPOLATE, BITS, MASK_BITS];
 const XOBJECT_RULES = [...IMAGE_RULES, FORM, REFERENCE, POSTSCRIPT];
 const ALL = [...XOBJECT_RULES, INTENT];
-const JPEG2000_RULES = [
-  "6.2.8.3-1",
-  "6.2.8.3-2",
-  "6.2.8.3-3",
-  "6.2.8.3-4",
-  "6.2.8.3-5",
-];
 const MAX_OBJECTS = 8192;
 const MAX_FILTERS = 32;
 const absent = value => value === undefined || value === null;
@@ -45,10 +38,7 @@ const absent = value => value === undefined || value === null;
 class PdfAXObjectInspection {
   constructor(host) {
     this.host = host;
-    this.jpeg2000 = new PdfARuleApplicability(
-      JPEG2000_RULES,
-      "No JPEG 2000 image was found in the inspected content."
-    );
+    this.jpeg2000 = new PdfAJpxInspection(host);
     this.inlineImages = new Map();
     this.incompleteScopes = new Map();
     this.seen = new Set();
@@ -134,7 +124,7 @@ class PdfAXObjectInspection {
   // Detect the image encoding without opening or trusting the codestream.
   // Only used images reach this point, not arbitrary streams or unused
   // entries in a resource dictionary (ISO WG decision A010).
-  imageFilters(dict, path, inline, filter) {
+  imageFilters(dict, path, inline, filter, source) {
     if (!inline && !absent(this.host.resolve(dict.getRaw("F")))) {
       this.jpeg2000.unknown(
         path + "/F",
@@ -154,7 +144,7 @@ class PdfAXObjectInspection {
     for (const raw of filters) {
       const name = inline ? raw : this.host.resolve(raw);
       if (isName(name, "JPXDecode")) {
-        this.jpeg2000.present(path, "An image declares the JPXDecode filter.");
+        this.jpeg2000.image(path, source);
       } else if (!(name instanceof Name) || isName(name, "JPX")) {
         this.jpeg2000.unknown(
           path,
@@ -173,7 +163,8 @@ class PdfAXObjectInspection {
       value.dict,
       path,
       false,
-      this.host.resolve(value.dict.getRaw("Filter"))
+      this.host.resolve(value.dict.getRaw("Filter")),
+      value
     );
   }
 
@@ -227,7 +218,7 @@ class PdfAXObjectInspection {
     }
     if (isName(subtype, "Image")) {
       this.check(POSTSCRIPT, true, path, "");
-      this.image(dict, path, false, explicitMask, depth);
+      this.image(dict, path, false, explicitMask, depth, stream);
       return;
     }
     if (!isName(subtype, "Form") && !(appearance && absent(subtype))) {
@@ -254,7 +245,7 @@ class PdfAXObjectInspection {
     }
   }
 
-  image(dict, path, inline, explicitMask, depth) {
+  image(dict, path, inline, explicitMask, depth, source = null) {
     const get = (key, alias) => {
       const value = dict.getRaw(key);
       if (!inline) {
@@ -270,7 +261,7 @@ class PdfAXObjectInspection {
       }
       return short ?? value;
     };
-    this.imageFilters(dict, path, inline, get("Filter", "F"));
+    this.imageFilters(dict, path, inline, get("Filter", "F"), source);
     for (const [id, key] of [
       [ALTERNATES, "Alternates"],
       [OPI, "OPI"],

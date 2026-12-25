@@ -1651,6 +1651,7 @@ async function inspectPdfAGraphics(xref, trusted) {
     transparency: inspection.transparency.finish(),
     usedForms: inspection.usedForms,
     resourceDefaults: inspection.resourceDefaults(),
+    readJpx: source => inspection.transparency.readJpx(source),
   };
 }
 

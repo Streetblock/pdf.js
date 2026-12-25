@@ -502,7 +502,7 @@ class PdfAContentInspection {
     }
   }
 
-  finish() {
+  async finish(readJpx) {
     const evidence = this.resources.finish();
     this.resources.graphics.finish(this.resources, this.note.bind(this));
     this.xobjects.finish(this.resources);
@@ -524,7 +524,7 @@ class PdfAContentInspection {
               location: "",
             }
         ),
-        ...this.xobjects.jpeg2000.checks(),
+        ...(await this.xobjects.jpeg2000.inspect(readJpx)),
       ],
       counts: this.counts,
     };
@@ -536,7 +536,8 @@ function inspectPdfAContent(
   trusted,
   usedForms = new Set(),
   usedGlyphs = new Map(),
-  resourceDefaults = []
+  resourceDefaults = [],
+  readJpx
 ) {
   const inspection = new PdfAContentInspection(xref, usedForms, usedGlyphs);
   if (trusted && !xref.encrypt) {
@@ -551,7 +552,7 @@ function inspectPdfAContent(
   for (const { id, status, location, detail } of resourceDefaults) {
     inspection.note(id, status, location, detail);
   }
-  return inspection.finish();
+  return inspection.finish(readJpx);
 }
 
 export { inspectPdfAContent };
