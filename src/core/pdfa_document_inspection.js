@@ -15,9 +15,12 @@
 
 import { CIRCULAR_REF, Dict, isName, Name, Ref } from "./primitives.js";
 import { BaseStream } from "./base_stream.js";
+import { checkSignatureContents } from "../../packages/pdfa-validator/index.js";
+import { checkSignatureRange } from "./pdfa_signature_range.js";
 import { inspectPdfAOptionalContentGroups } from "./pdfa_object_inspection.js";
 import { MissingDataException } from "./core_utils.js";
 import { PdfARuleApplicability } from "./pdfa_rule_applicability.js";
+import { stringToBytes } from "../shared/util.js";
 import { stringToPDFString } from "./string_utils.js";
 
 const MAX_DEPTH = 48;
@@ -27,8 +30,8 @@ const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
 const DOCUMENT_METADATA = "6.6.2.1-1";
 const PERMISSIONS = "6.1.12-1";
 const SIGNATURE_REFERENCES = "6.1.12-2";
-// These three pending rules have the same trigger, a signature field value.
 const SIGNATURE_RULES = ["6.4.3-1", "6.4.3-2", "6.4.3-3"];
+const SIGNATURE_HEX = "PDF-SIGNATURE-HEX";
 const NON_SIGNATURE_TYPES = new Set(["Btn", "Tx", "Ch"]);
 const PAGE_BOX_SIZE = "6.1.13-11";
 const MIN_PAGE_EXTENT = 3;
@@ -201,8 +204,11 @@ class PdfADocumentInspection {
     this.outlineItems = new Set();
     this.formFields = new Set();
     this.signatureWidgets = new Map();
+    this.permissionSignatures = new Map();
+    this.fieldSignatures = new Set();
+    this.signatureBudget = {};
     this.signatureScope = new PdfARuleApplicability(
-      SIGNATURE_RULES,
+      [...SIGNATURE_RULES, SIGNATURE_HEX],
       "No signature field with a signature dictionary was found."
     );
     this.docMDP = false;
@@ -352,6 +358,14 @@ class PdfADocumentInspection {
     this.catalogNames(catalog.getRaw("Names"), `${path}/Names`);
     this.outlines(catalog.getRaw("Outlines"), `${path}/Outlines`);
     this.acroForm(catalog.getRaw("AcroForm"), `${path}/AcroForm`);
+    for (const [signature, location] of this.permissionSignatures) {
+      if (!this.fieldSignatures.has(signature)) {
+        this.signatureScope.unknown(
+          location,
+          "A permission signature could not be confirmed in the field tree."
+        );
+      }
+    }
     for (const [widget, location] of this.signatureWidgets) {
       if (!this.formFields.has(widget)) {
         this.signatureScope.unknown(
@@ -401,10 +415,11 @@ class PdfADocumentInspection {
     // alone cannot establish that link, nor may we assert absence.
     for (const key of ["DocMDP", "UR3", "UR"]) {
       const value = perms.getRaw(key);
-      if (!isAbsent(this.resolve(value, true))) {
-        this.signatureScope.unknown(
-          referenceLocation(`${path}/${key}`, value),
-          "A permission signature could not be confirmed in the field tree."
+      const signature = this.resolve(value, true);
+      if (!isAbsent(signature)) {
+        this.permissionSignatures.set(
+          signature,
+          referenceLocation(`${path}/${key}`, value)
         );
       }
     }
@@ -1730,12 +1745,84 @@ class PdfADocumentInspection {
     this.fields(form.getRaw("Fields"), `${path}/Fields`, 0);
   }
 
+  checkSignature(signature, raw, owner, path) {
+    if (this.fieldSignatures.has(signature)) {
+      return;
+    }
+    this.fieldSignatures.add(signature);
+    this.signatureScope.present(path, "Signature field value found.");
+    const coverage = checkSignatureRange(
+      this.xref,
+      signature,
+      raw,
+      this.signatureBudget,
+      owner
+    );
+    this.note(
+      SIGNATURE_RULES[0],
+      coverage.status,
+      path + "/ByteRange",
+      coverage.detail
+    );
+    // Keep an invalid byte range independent of certificate presence and
+    // signer count. A repaired or ambiguous string is not reliable evidence.
+    const contents = signature.getRaw("Contents");
+    const location = path + "/Contents";
+    // ISO 32000-1, Table 252 requires a hexadecimal string in the
+    // presence of ByteRange. Literal strings can carry identical DER bytes.
+    if (isAbsent(signature.getRaw("ByteRange"))) {
+      this.note(
+        SIGNATURE_HEX,
+        "not-applicable",
+        location,
+        "No ByteRange entry."
+      );
+    } else if (typeof coverage.hexString === "boolean") {
+      this.check(
+        SIGNATURE_HEX,
+        coverage.hexString,
+        location,
+        "Contents must be a hexadecimal string when ByteRange is present."
+      );
+    } else if (contents instanceof Ref || typeof contents === "string") {
+      this.unknown(
+        [SIGNATURE_HEX],
+        location,
+        "Original Contents syntax unavailable."
+      );
+    } else {
+      this.note(SIGNATURE_HEX, "fail", location, "Missing Contents string.");
+    }
+    if (coverage.contentsUnverified || contents instanceof Ref) {
+      this.unknown(
+        SIGNATURE_RULES.slice(1),
+        location,
+        "The original signature string could not be verified."
+      );
+    } else if (typeof contents !== "string") {
+      for (const id of SIGNATURE_RULES.slice(1)) {
+        this.note(
+          id,
+          "fail",
+          location,
+          "A signature requires a Contents string containing DER SignedData."
+        );
+      }
+    } else {
+      for (const item of checkSignatureContents(stringToBytes(contents))) {
+        this.note(item.id, item.status, location, item.detail);
+      }
+    }
+  }
+
   // ISO 32000-1, Table 220 and 12.7.4.5: /FT and /V are inheritable.
   // An empty signature field is not a signature. A dictionary is sufficient
   // to trigger all three rules even with missing or malformed /Contents.
   signatureField(field, location, parent) {
     const type = this.resolve(field.getRaw("FT"), true) ?? parent?.type;
-    const raw = field.getRaw("V") ?? parent?.value;
+    const local = field.getRaw("V");
+    const raw = local ?? parent?.value;
+    const owner = isAbsent(local) ? parent?.owner : field;
     const linked =
       parent?.linked !== false &&
       (this.resolve(field.getRaw("Parent"), true) ?? null) ===
@@ -1746,10 +1833,7 @@ class PdfADocumentInspection {
       const value = this.resolve(raw, true);
       const path = referenceLocation(`${location}/V`, raw);
       if (value instanceof Dict) {
-        this.signatureScope.present(
-          path,
-          "Signature field value found. Byte range and PKCS#7 checks are pending."
-        );
+        this.checkSignature(value, raw, owner, path);
       } else if (!isAbsent(value)) {
         this.signatureScope.unknown(path, "Unreadable signature field value.");
       }
@@ -1759,7 +1843,7 @@ class PdfADocumentInspection {
     ) {
       this.signatureScope.unknown(location, "Unresolved form field type.");
     }
-    return { field, type, value: raw, linked };
+    return { field, type, value: raw, owner, linked };
   }
 
   fields(raw, path, depth, parent = null) {
@@ -1832,11 +1916,25 @@ class PdfADocumentInspection {
     }
   }
 
+  signatureChecks() {
+    const scope = this.signatureScope;
+    return scope.checks().map(item => {
+      const finding = this.checks.get(item.id);
+      if (!scope.occurrence || !finding) {
+        return item;
+      }
+      if (scope.incomplete && finding.status === "pass") {
+        return { ...item, ...scope.incomplete };
+      }
+      return { ...finding, applicability: "applicable" };
+    });
+  }
+
   finish() {
     return {
       checks: ALL_RULES.flatMap(id =>
         id === SIGNATURE_RULES
-          ? this.signatureScope.checks()
+          ? this.signatureChecks()
           : this.checks.get(id) || {
               id,
               status: "not-applicable",
