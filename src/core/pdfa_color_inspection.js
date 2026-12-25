@@ -22,6 +22,7 @@ import {
   Name,
   Ref,
 } from "./primitives.js";
+import { escapePDFName, MissingDataException } from "./core_utils.js";
 import { Lexer, Parser } from "./parser.js";
 import {
   resolvePdfAObject,
@@ -31,8 +32,8 @@ import { BaseStream } from "./base_stream.js";
 import { EvaluatorPreprocessor } from "./evaluator.js";
 import { EXPLICIT_RESOURCES } from "./pdfa_resource_inspection.js";
 import { FlateStream } from "./flate_stream.js";
-import { MissingDataException } from "./core_utils.js";
 import { PdfARuleApplicability } from "./pdfa_rule_applicability.js";
+import { PdfASpotInspection } from "./pdfa_spot_inspection.js";
 import { readFlate } from "./pdfa_xref_inspection.js";
 import { Stream } from "./stream.js";
 import { TransparencyInspection } from "./pdfa_transparency_inspection.js";
@@ -43,6 +44,7 @@ const OUTPUT = "6.2.3-1",
   SHARED = "6.2.3-2",
   EXTERNAL = "6.2.3-3";
 const INPUT = "6.2.4.2-1";
+const OVERPRINT = "6.2.4.2-2";
 const DEVICES = new Map([
   [
     "DeviceRGB",
@@ -155,10 +157,12 @@ function profileHeader(bytes) {
 // Look at selected colour spaces, independently of the preflight of all
 // declared ICC profiles. An unused resource does not select a colour space.
 // Conversely, cs/CS alone is enough, even before a painting operator.
-class ColorApplicability {
+class ColorRules {
   constructor(host) {
     this.host = host;
     this.remaining = MAX_OPS;
+    this.spots = new PdfASpotInspection(host, UNKNOWN);
+    this.overprint = null;
     this.deviceN = new PdfARuleApplicability(
       ["6.1.13-9", "6.2.4.4-1"],
       "No DeviceN colour space was encountered."
@@ -168,17 +172,75 @@ class ColorApplicability {
       "No Separation colour space was encountered."
     );
     this.cmyk = new PdfARuleApplicability(
-      ["6.2.4.2-2"],
+      [OVERPRINT],
       "No ICCBased CMYK colour space was encountered."
     );
   }
 
   checks() {
-    return [
-      ...this.deviceN.checks(),
-      ...this.separation.checks(),
-      ...this.cmyk.checks(),
-    ];
+    const results = new Map(this.spots.checks().map(item => [item.id, item]));
+    if (this.overprint) {
+      results.set(OVERPRINT, this.overprint);
+    }
+    // An incomplete search can still prove a violation. It cannot prove
+    // agreement across the document, or that no forbidden paint occurred.
+    return [this.deviceN, this.separation, this.cmyk].flatMap(scope =>
+      scope.checks().map(item => {
+        const finding = results.get(item.id);
+        if (!scope.occurrence || !finding) {
+          return item;
+        }
+        if (scope.incomplete && finding.status === "pass") {
+          return { ...item, ...scope.incomplete };
+        }
+        return { ...finding, applicability: "applicable" };
+      })
+    );
+  }
+
+  // ISO 32000-1, Table 58. A supplied OP also sets the nonstroking
+  // flag unless the same dictionary contains an explicit op.
+  graphicsState(gs, state) {
+    const stroke = this.host.get(gs, "OP");
+    const fill = this.host.get(gs, "op") ?? stroke;
+    const mode = this.host.get(gs, "OPM");
+    if (!absent(stroke)) {
+      state.strokeOverprint = typeof stroke === "boolean" ? stroke : UNKNOWN;
+    }
+    if (!absent(fill)) {
+      state.fillOverprint = typeof fill === "boolean" ? fill : UNKNOWN;
+    }
+    if (!absent(mode)) {
+      state.overprintMode = mode === 0 || mode === 1 ? mode : UNKNOWN;
+    }
+  }
+
+  // Test at the point of use. A gs or Q between cs/CS and painting
+  // can change either flag or the mode independently of the colour.
+  paint(state, kind, path) {
+    if (!state[kind + "CMYK"] || state.ignoreColors) {
+      return;
+    }
+    const flag = state[kind + "Overprint"];
+    const mode = state.overprintMode;
+    if (flag === false || mode === 0) {
+      return;
+    }
+    if (flag === true && mode === 1) {
+      if (this.overprint?.status !== "fail") {
+        this.overprint = {
+          id: OVERPRINT,
+          status: "fail",
+          location: path,
+          detail: `ICCBased CMYK ${kind} uses overprinting with OPM 1.`,
+        };
+      }
+    } else {
+      this.cmyk.unknown(
+        path,
+        `The ${kind} overprint flag or mode is unresolved.`
+      );
+    }
   }
 
   unknown(path, detail = "A used colour space could not be resolved.") {
@@ -206,33 +268,47 @@ class ColorApplicability {
     const name = device.substitute;
     const value = this.host.resource(resources, "ColorSpace", name);
     if (!absent(value)) {
-      await this.use(value, resources, at(path, name), depth + 1);
+      const cmyk = await this.use(value, resources, at(path, name), depth + 1);
+      if (cmyk && device.signature !== "CMYK") {
+        this.cmyk.unknown(
+          path,
+          "The default colour space has the wrong number of components."
+        );
+        return false;
+      }
+      return cmyk;
     }
+    return false;
   }
 
+  // Return true for a CMYK paint source. A CMYK profile nested in
+  // an alternate or a blending space alone is not a CMYK paint.
   async use(raw, resources, path, depth = 0) {
     if (--this.remaining < 0 || depth > MAX_DEPTH) {
       this.unknown(path, "The colour space traversal limit was reached.");
-      return;
+      return false;
     }
     const host = this.host;
     const space = host.resolve(raw);
     if (space instanceof Name) {
       if (space.name === "Pattern") {
-        return;
+        return false;
       }
       const device = DEVICES.get(space.name);
       if (device) {
-        await this.device(device, resources, path, depth);
-      } else {
-        const target = host.resource(resources, "ColorSpace", space.name);
-        await this.use(target, resources, path, depth + 1);
+        return this.device(device, resources, path, depth);
       }
-      return;
+      const target = host.resource(resources, "ColorSpace", space.name);
+      return this.use(
+        target,
+        resources,
+        at(path, escapePDFName(space.name.slice(0, 127))),
+        depth + 1
+      );
     }
     if (!Array.isArray(space)) {
       this.unknown(path);
-      return;
+      return false;
     }
     const type = host.resolve(space[0]);
     const nested = (value, key) =>
@@ -262,25 +338,26 @@ class ColorApplicability {
             "The ICC data colour space and component count could not be confirmed."
           );
         } else if (header.space === "CMYK") {
-          this.cmyk.present(
-            path,
-            "ICCBased CMYK is used. Overprint mode remains unchecked."
-          );
+          this.cmyk.present(path, "ICCBased CMYK is used.");
+          this.overprint ??= {
+            id: OVERPRINT,
+            status: "pass",
+            location: path,
+            detail:
+              "No ICCBased CMYK paint with enabled overprinting and OPM 1 was found.",
+          };
+          return true;
         }
         break;
       }
       case "Separation":
-        this.separation.present(
-          path,
-          "A Separation colour space is used. Tint and alternate consistency remain unchecked."
-        );
+        this.separation.present(path, "A Separation colour space is used.");
+        await this.spots.separation(space, path);
         await nested(space[2], "Alternate");
         break;
       case "DeviceN": {
-        this.deviceN.present(
-          path,
-          "A DeviceN colour space is used. Colourant limits and definitions remain unchecked."
-        );
+        this.deviceN.present(path, "A DeviceN colour space is used.");
+        await this.spots.deviceN(space, path);
         await nested(space[2], "Alternate");
         const attributes = host.resolve(space[4]);
         if (absent(attributes)) {
@@ -314,6 +391,7 @@ class ColorApplicability {
       default:
         this.unknown(path);
     }
+    return false;
   }
 }
 
@@ -337,7 +415,7 @@ class ColorInspection {
     this.resourceNodes = new Set();
     this.forms = new Set();
     this.usedForms = new Set();
-    this.applicability = new ColorApplicability(this);
+    this.colorRules = new ColorRules(this);
     this.output = null;
     this.pageUse = null;
     this.transparency = new TransparencyInspection(this, UNKNOWN);
@@ -376,7 +454,7 @@ class ColorInspection {
   }
 
   unavailable(path, detail) {
-    this.applicability.unknown(path, detail);
+    this.colorRules.unknown(path, detail);
     this.unknown(path, detail);
     this.transparency.unknown(path, detail, !this.pageUse);
     this.useTransparency(UNKNOWN, path);
@@ -386,7 +464,7 @@ class ColorInspection {
     if (depth <= MAX_DEPTH && this.items-- > 0) {
       return true;
     }
-    this.applicability.unknown(
+    this.colorRules.unknown(
       path,
       "The color inspection reached its traversal limit."
     );
@@ -884,7 +962,7 @@ class ColorInspection {
       ? null
       : await this.color(raw, resources, at(path, device.substitute));
     if (!absent(raw)) {
-      await this.applicability.use(raw, resources, at(path, device.substitute));
+      await this.colorRules.use(raw, resources, at(path, device.substitute));
     }
     const hasDefault =
       !alternative?.forbiddenDefault &&
@@ -948,6 +1026,7 @@ class ColorInspection {
   }
 
   async paintObject(state, kind, path, depth) {
+    this.colorRules.paint(state, kind, path);
     await this.composite(state, kind, path, depth);
     if (!state.ignoreColors || state[kind]?.pattern) {
       await this.paint(state[kind], path, state.inheritedResources);
@@ -964,17 +1043,25 @@ class ColorInspection {
     if (isName(type, "Image")) {
       const mask = this.get(obj.dict, "ImageMask");
       if (mask !== true) {
-        await this.applicability.use(
+        // ISO 32000-1, 8.6.7: OPM 1 concerns the current graphics
+        // colour, not image samples or colours computed by a shading.
+        await this.colorRules.use(
           this.get(obj.dict, "ColorSpace"),
           resources,
           at(path, "ColorSpace")
         );
+        if (!absent(mask) && mask !== false) {
+          this.colorRules.unknown(at(path, "ImageMask"));
+        }
+      } else {
+        // Stencils paint with the current nonstroking colour.
+        this.colorRules.paint(state, "fill", path);
       }
       const softMask = this.get(obj.dict, "SMask");
       if (softMask instanceof BaseStream) {
         const color = this.get(softMask.dict, "ColorSpace");
         if (!isName(color, "DeviceGray")) {
-          await this.applicability.use(
+          await this.colorRules.use(
             color,
             resources,
             at(path, "SMask/ColorSpace")
@@ -988,7 +1075,7 @@ class ColorInspection {
           (!(softMask instanceof BaseStream) ||
             !absent(this.get(softMask.dict, "SMask"))))
       ) {
-        this.applicability.unknown(
+        this.colorRules.unknown(
           path,
           "The image mask or alternate images could not be fully inspected."
         );
@@ -1006,7 +1093,7 @@ class ColorInspection {
         (hardMask instanceof BaseStream &&
           this.get(hardMask.dict, "ImageMask") !== true)
       ) {
-        this.applicability.unknown(at(path, "Mask"));
+        this.colorRules.unknown(at(path, "Mask"));
       }
       if (hardMask === UNKNOWN) {
         this.useTransparency(UNKNOWN, path);
@@ -1069,7 +1156,7 @@ class ColorInspection {
       } else if (state.maskSubtype === "Luminosity") {
         kind = "luminosity-mask";
       }
-      await this.applicability.group(obj.dict, local, path);
+      await this.colorRules.group(obj.dict, local, path);
       const group = await this.transparency.group(obj.dict, local, path, kind);
       const child = { ...state, maskSubtype: null, inheritedResources };
       if (group.status !== "absent") {
@@ -1152,12 +1239,20 @@ class ColorInspection {
           state = stack.pop();
         } else if (Object.hasOwn(SHORTCUTS, op)) {
           const kind = op === op.toUpperCase() ? "stroke" : "fill";
-          await this.applicability.device(
+          const cmyk = await this.colorRules.device(
             DEVICES.get(SHORTCUTS[op]),
             resources,
             location
           );
-          state[kind] = args.every(Number.isFinite)
+          const valid = args.every(Number.isFinite);
+          if (!valid) {
+            this.colorRules.unknown(
+              location,
+              "The device colour operands are invalid."
+            );
+          }
+          state[kind + "CMYK"] = cmyk && valid;
+          state[kind] = valid
             ? {
                 device: DEVICES.get(SHORTCUTS[op]),
                 resources,
@@ -1165,16 +1260,21 @@ class ColorInspection {
               }
             : UNKNOWN;
         } else if (op === "cs" || op === "CS") {
-          await this.applicability.use(args[0], resources, location);
+          const kind = op === "cs" ? "fill" : "stroke";
+          state[kind + "CMYK"] = await this.colorRules.use(
+            args[0] instanceof Name ? args[0] : UNKNOWN,
+            resources,
+            location
+          );
           const color = await this.color(args[0], resources, location);
-          state[op === "cs" ? "fill" : "stroke"] = color?.device
+          state[kind] = color?.device
             ? { ...color, inheritedResources: state.inheritedResources }
             : color;
         } else if (
           (op === "scn" || op === "SCN") &&
           args.at(-1) instanceof Name
         ) {
-          this.applicability.unknown(
+          this.colorRules.unknown(
             location,
             "Pattern content is outside this inspection."
           );
@@ -1201,7 +1301,7 @@ class ColorInspection {
               ? this.resource(resources, "Shading", args[0].name)
               : UNKNOWN;
           const dict = shading instanceof BaseStream ? shading.dict : shading;
-          await this.applicability.use(
+          await this.colorRules.use(
             dict instanceof Dict ? this.get(dict, "ColorSpace") : UNKNOWN,
             resources,
             at(location, "ColorSpace")
@@ -1230,6 +1330,9 @@ class ColorInspection {
           if (!(gs instanceof Dict)) {
             Object.assign(state, {
               font: UNKNOWN,
+              fillOverprint: UNKNOWN,
+              strokeOverprint: UNKNOWN,
+              overprintMode: UNKNOWN,
               blend: UNKNOWN,
               fillAlpha: UNKNOWN,
               strokeAlpha: UNKNOWN,
@@ -1240,6 +1343,7 @@ class ColorInspection {
               "The graphics state could not be inspected."
             );
           } else {
+            this.colorRules.graphicsState(gs, state);
             const font = this.get(gs, "Font");
             if (!absent(font)) {
               state.font = Array.isArray(font)
@@ -1253,7 +1357,7 @@ class ColorInspection {
             );
             const mask = delta.mask;
             if (mask === UNKNOWN) {
-              this.applicability.unknown(at(location, "SMask"));
+              this.colorRules.unknown(at(location, "SMask"));
             }
             if (mask && mask !== UNKNOWN) {
               // The mask source is evaluated with the graphics state at gs.
@@ -1290,7 +1394,7 @@ class ColorInspection {
             // (ISO 32000-1, 9.3.6). Its colour operators remain uninspected.
             if (state.mode === 3 || state.mode === 7) {
               if (!(subtype instanceof Name) || isName(subtype, "Type3")) {
-                this.applicability.unknown(
+                this.colorRules.unknown(
                   location,
                   "Type 3 colour operations could not be excluded."
                 );
@@ -1392,7 +1496,7 @@ class ColorInspection {
       masks: new Set(),
     };
     try {
-      await this.applicability.group(node, resources, path);
+      await this.colorRules.group(node, resources, path);
       const group = await this.transparency.group(
         node,
         resources,
@@ -1430,6 +1534,11 @@ class ColorInspection {
       ...OPAQUE,
       fill: gray,
       stroke: gray,
+      fillCMYK: false,
+      strokeCMYK: false,
+      fillOverprint: false,
+      strokeOverprint: false,
+      overprintMode: 0,
       mode: 0,
       font: null,
       pageResources,
@@ -1500,7 +1609,7 @@ class ColorInspection {
     // PDF/A permits only the normal appearance here. The document rules
     // inspect additional appearance keys separately.
     if (!absent(this.get(ap, "R")) || !absent(this.get(ap, "D"))) {
-      this.applicability.unknown(
+      this.colorRules.unknown(
         path,
         "Additional annotation appearances are outside this inspection."
       );
@@ -1611,7 +1720,7 @@ class ColorInspection {
               detail: "No applicable color evidence in the inspected scope.",
             }
         ),
-        ...this.applicability.checks(),
+        ...this.colorRules.checks(),
       ],
       counts: this.counts,
     };
@@ -1628,7 +1737,7 @@ async function inspectPdfAGraphics(xref, trusted) {
   const catalog =
     trusted && !xref.encrypt ? inspection.get(xref.trailer, "Root") : null;
   if (!(catalog instanceof Dict)) {
-    inspection.applicability.unknown(
+    inspection.colorRules.unknown(
       "/Root",
       "The original document color objects could not be established."
     );
