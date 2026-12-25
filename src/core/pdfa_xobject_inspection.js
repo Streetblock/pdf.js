@@ -13,8 +13,9 @@
  * limitations under the License.
  */
 
-import { Dict, isName, Ref } from "./primitives.js";
+import { Dict, isName, Name, Ref } from "./primitives.js";
 import { BaseStream } from "./base_stream.js";
+import { PdfARuleApplicability } from "./pdfa_rule_applicability.js";
 import { renderingIntentStatus } from "./pdfa_graphics_state_inspection.js";
 import { UNREADABLE_PDF_A_OBJECT as UNKNOWN } from "./pdfa_object_inspection.js";
 
@@ -30,12 +31,24 @@ const ALTERNATES = "6.2.8-1",
 const IMAGE_RULES = [ALTERNATES, OPI, INTERPOLATE, BITS, MASK_BITS];
 const XOBJECT_RULES = [...IMAGE_RULES, FORM, REFERENCE, POSTSCRIPT];
 const ALL = [...XOBJECT_RULES, INTENT];
+const JPEG2000_RULES = [
+  "6.2.8.3-1",
+  "6.2.8.3-2",
+  "6.2.8.3-3",
+  "6.2.8.3-4",
+  "6.2.8.3-5",
+];
 const MAX_OBJECTS = 8192;
+const MAX_FILTERS = 32;
 const absent = value => value === undefined || value === null;
 
 class PdfAXObjectInspection {
   constructor(host) {
     this.host = host;
+    this.jpeg2000 = new PdfARuleApplicability(
+      JPEG2000_RULES,
+      "No JPEG 2000 image was found in the inspected content."
+    );
     this.inlineImages = new Map();
     this.incompleteScopes = new Map();
     this.seen = new Set();
@@ -53,6 +66,9 @@ class PdfAXObjectInspection {
 
   unknown(path, rules = ALL) {
     this.host.unknown(rules, path, "The XObject evidence is incomplete.");
+    if (rules === ALL) {
+      this.jpeg2000.unknown(path, "The image usage could not be established.");
+    }
   }
 
   inline(scope, dict, path) {
@@ -75,6 +91,14 @@ class PdfAXObjectInspection {
       if (!scope) {
         continue;
       }
+      if (scope.finding && scope.finding.status !== "pass") {
+        // A missing resource may hide nested images, e.g. in a pattern,
+        // a soft-mask Form or a Type 3 glyph.
+        this.jpeg2000.unknown(
+          scope.finding.location,
+          "A referenced resource could not be inspected."
+        );
+      }
       if (this.incompleteScopes.has(scope)) {
         this.unknown(this.incompleteScopes.get(scope));
       }
@@ -86,6 +110,71 @@ class PdfAXObjectInspection {
         this.external(stream, path);
       }
     }
+    for (const [id, scope] of resources.scopes) {
+      if (
+        !scope.glyphFont ||
+        !resources.used.has(scope.glyphFont) ||
+        resources.used.has(id)
+      ) {
+        continue;
+      }
+      const path =
+        this.incompleteScopes.get(scope) ??
+        this.inlineImages.get(scope)?.[0]?.path ??
+        scope.xobjects.values().next().value;
+      if (path) {
+        this.jpeg2000.unknown(
+          path,
+          "The use of a Type 3 glyph containing possible images is uncertain."
+        );
+      }
+    }
+  }
+
+  // Detect the image encoding without opening or trusting the codestream.
+  // Only used images reach this point, not arbitrary streams or unused
+  // entries in a resource dictionary (ISO WG decision A010).
+  imageFilters(dict, path, inline, filter) {
+    if (!inline && !absent(this.host.resolve(dict.getRaw("F")))) {
+      this.jpeg2000.unknown(
+        path + "/F",
+        "The image refers to an external stream."
+      );
+      return;
+    }
+    if (absent(filter)) {
+      return;
+    }
+    path += "/Filter";
+    const filters = Array.isArray(filter) ? filter : [filter];
+    if (filters.length > MAX_FILTERS) {
+      this.jpeg2000.unknown(path, "Image filter inspection limit reached.");
+      return;
+    }
+    for (const raw of filters) {
+      const name = inline ? raw : this.host.resolve(raw);
+      if (isName(name, "JPXDecode")) {
+        this.jpeg2000.present(path, "An image declares the JPXDecode filter.");
+      } else if (!(name instanceof Name) || isName(name, "JPX")) {
+        this.jpeg2000.unknown(
+          path,
+          "The image filter is unresolved or ambiguous."
+        );
+      }
+    }
+  }
+
+  thumbnail(value, path) {
+    if (!(value instanceof BaseStream) || !(value.dict instanceof Dict)) {
+      this.jpeg2000.unknown(path, "The thumbnail could not be inspected.");
+      return;
+    }
+    this.imageFilters(
+      value.dict,
+      path,
+      false,
+      this.host.resolve(value.dict.getRaw("Filter"))
+    );
   }
 
   check(id, ok, path, detail) {
@@ -146,6 +235,13 @@ class PdfAXObjectInspection {
       return;
     }
     this.check(POSTSCRIPT, true, path, "");
+    const type = get("Type");
+    if ((!absent(type) && !isName(type, "XObject")) || !absent(get("Ref"))) {
+      this.jpeg2000.unknown(
+        path,
+        "The Form is external or has an invalid type."
+      );
+    }
     for (const key of ["OPI", "PS", "Subtype2", "Ref"]) {
       const value = get(key);
       const ok = key === "Subtype2" ? !isName(value, "PS") : absent(value);
@@ -174,12 +270,23 @@ class PdfAXObjectInspection {
       }
       return short ?? value;
     };
+    this.imageFilters(dict, path, inline, get("Filter", "F"));
     for (const [id, key] of [
       [ALTERNATES, "Alternates"],
       [OPI, "OPI"],
       [INTERPOLATE, "Interpolate"],
     ]) {
       const value = get(key, id === INTERPOLATE ? "I" : null);
+      if (
+        id === ALTERNATES &&
+        !absent(value) &&
+        !(Array.isArray(value) && !value.length)
+      ) {
+        this.jpeg2000.unknown(
+          path + "/Alternates",
+          "Alternate image data could not be ruled out."
+        );
+      }
       const ok = absent(value) || (id === INTERPOLATE && value === false);
       this.check(
         id,

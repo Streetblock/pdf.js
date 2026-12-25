@@ -48,6 +48,7 @@ const TOKEN_RULES = [
 const STREAM_RULES = [...TOKEN_RULES, INLINE_FILTER];
 const IDS = [...STREAM_RULES, EXPLICIT_RESOURCES, ...XOBJECT_RULES];
 const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
+const PAGE_TREE_PATH = /^\/Root$|\/(?:Pages|Kids)(?:\[\d+\])?$/;
 const MAX_DEPTH = 64;
 const MAX_VISITS = 32_768;
 const MAX_CONTENT_BYTES = 4 * 1024 * 1024;
@@ -84,6 +85,9 @@ class PdfAContentInspection {
   }
 
   unknown(ids, path, detail) {
+    if (ids === IDS) {
+      this.xobjects.jpeg2000.unknown(path, detail);
+    }
     for (const id of ids) {
       this.note(id, "unknown", path, detail);
     }
@@ -107,14 +111,18 @@ class PdfAContentInspection {
     }
     const value = this.resolve(raw);
     if (value === UNREADABLE_PDF_A_OBJECT) {
-      const rules = /^\/Root$|\/(?:Pages|Kids)(?:\[\d+\])?$/.test(path)
-        ? IDS
-        : STREAM_RULES;
+      const rules = PAGE_TREE_PATH.test(path) ? IDS : STREAM_RULES;
       this.unknown(rules, path, "A document object could not be resolved.");
       return;
     }
     const object = value instanceof BaseStream ? value.dict : value;
     if (!(object instanceof Dict) && !Array.isArray(object)) {
+      if (PAGE_TREE_PATH.test(path)) {
+        this.xobjects.jpeg2000.unknown(
+          path,
+          "The document page tree is incomplete."
+        );
+      }
       return;
     }
     const identity = raw instanceof Ref ? raw : object;
@@ -151,6 +159,21 @@ class PdfAContentInspection {
   dictionary(dict, value, path) {
     const type = this.resolve(dict.getRaw("Type"));
     const subtype = this.resolve(dict.getRaw("Subtype"));
+    if (
+      (isName(type, "Catalog") && !dict.has("Pages")) ||
+      (isName(type, "Pages") &&
+        !Array.isArray(this.resolve(dict.getRaw("Kids")))) ||
+      (dict.has("Contents") &&
+        dict.has("Parent") &&
+        absent(subtype) &&
+        !isName(type, "Page") &&
+        !isName(type, "Annot"))
+    ) {
+      this.xobjects.jpeg2000.unknown(
+        path,
+        "The document page tree is incomplete."
+      );
+    }
     const form =
       value instanceof BaseStream &&
       isName(subtype, "Form") &&
@@ -180,6 +203,10 @@ class PdfAContentInspection {
       this.patterns(dict, path, 0);
     }
     if (isName(type, "Page")) {
+      const thumbnail = this.resolve(dict.getRaw("Thumb"));
+      if (!absent(thumbnail)) {
+        this.xobjects.thumbnail(thumbnail, path + "/Thumb");
+      }
       const contents = this.resolve(dict.getRaw("Contents"));
       if (!absent(contents)) {
         this.content(
@@ -488,10 +515,17 @@ class PdfAContentInspection {
       );
     }
     return {
-      checks: IDS.map(
-        id =>
-          this.checks.get(id) ?? { id, status: "not-applicable", location: "" }
-      ),
+      checks: [
+        ...IDS.map(
+          id =>
+            this.checks.get(id) ?? {
+              id,
+              status: "not-applicable",
+              location: "",
+            }
+        ),
+        ...this.xobjects.jpeg2000.checks(),
+      ],
       counts: this.counts,
     };
   }

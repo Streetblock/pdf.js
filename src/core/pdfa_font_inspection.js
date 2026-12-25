@@ -89,6 +89,7 @@ import { getStdFontMap } from "./standard_fonts.js";
 import { inspectPdfAType1CharString } from "./pdfa_type1_charstring_inspection.js";
 import { inspectPdfAType1Seac } from "./pdfa_type1_seac_inspection.js";
 import { MissingDataException } from "./core_utils.js";
+import { PdfARuleApplicability } from "./pdfa_rule_applicability.js";
 import { readFlate } from "./pdfa_xref_inspection.js";
 import { Stream } from "./stream.js";
 
@@ -197,6 +198,10 @@ class PdfAFontInspection {
     };
     this.fonts = new Map();
     this.checkedDictionaries = new Set();
+    this.cidLimit = new PdfARuleApplicability(
+      ["6.1.13-10"],
+      "No embedded encoding CMap was used by a Type 0 font."
+    );
     this.visits = 0;
     this.operators = 0;
     this.counts = { pages: 0, streams: 0, fonts: 0, glyphs: 0 };
@@ -209,6 +214,9 @@ class PdfAFontInspection {
   }
 
   unknown(path, detail, ids = ALL_RULES) {
+    if (ids === ALL_RULES || ids === DICTIONARY_RULES) {
+      this.cidLimit.unknown(path, detail);
+    }
     for (const id of ids) {
       this.note(id, "unknown", path, detail);
     }
@@ -1121,6 +1129,28 @@ class PdfAFontInspection {
     const correctRole = descendant
       ? cidType2 || isName(subtype, "CIDFontType0")
       : simple || composite;
+    // CMapFile here is the embedded character-code-to-CID program. Neither
+    // /ToUnicode nor a named /Encoding (including Identity-H/V) supplies one.
+    // Detect the stream even if decoding it or resolving the CIDFont fails.
+    if (!descendant && composite && !this.cidLimit.occurrence) {
+      const encoding = this.field(font, "Encoding");
+      if (encoding instanceof BaseStream) {
+        this.cidLimit.present(
+          path + "/Encoding",
+          "A used Type 0 font selects an embedded encoding CMap."
+        );
+      } else if (!(encoding instanceof Name)) {
+        this.cidLimit.unknown(
+          path + "/Encoding",
+          "The Type 0 encoding could not be identified."
+        );
+      }
+    } else if (!descendant && !correctRole) {
+      this.cidLimit.unknown(
+        path + "/Subtype",
+        "The used font subtype could not be established."
+      );
+    }
     this.dictionaryCheck(
       FONT_SUBTYPE,
       path + "/Subtype",
@@ -2323,15 +2353,18 @@ class PdfAFontInspection {
 
   finish() {
     return {
-      checks: [...ALL_RULES, REPERTOIRE].map(
-        id =>
-          this.checks.get(id) || {
-            id,
-            status: "not-applicable",
-            location: "",
-            detail: "No applicable shown text in the inspected content.",
-          }
-      ),
+      checks: [
+        ...[...ALL_RULES, REPERTOIRE].map(
+          id =>
+            this.checks.get(id) || {
+              id,
+              status: "not-applicable",
+              location: "",
+              detail: "No applicable shown text in the inspected content.",
+            }
+        ),
+        ...this.cidLimit.checks(),
+      ],
       counts: this.counts,
     };
   }

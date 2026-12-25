@@ -32,6 +32,7 @@ import { EvaluatorPreprocessor } from "./evaluator.js";
 import { EXPLICIT_RESOURCES } from "./pdfa_resource_inspection.js";
 import { FlateStream } from "./flate_stream.js";
 import { MissingDataException } from "./core_utils.js";
+import { PdfARuleApplicability } from "./pdfa_rule_applicability.js";
 import { readFlate } from "./pdfa_xref_inspection.js";
 import { Stream } from "./stream.js";
 import { TransparencyInspection } from "./pdfa_transparency_inspection.js";
@@ -151,6 +152,171 @@ function profileHeader(bytes) {
   };
 }
 
+// Look at selected colour spaces, independently of the preflight of all
+// declared ICC profiles. An unused resource does not select a colour space.
+// Conversely, cs/CS alone is enough, even before a painting operator.
+class ColorApplicability {
+  constructor(host) {
+    this.host = host;
+    this.remaining = MAX_OPS;
+    this.deviceN = new PdfARuleApplicability(
+      ["6.1.13-9", "6.2.4.4-1"],
+      "No DeviceN colour space was encountered."
+    );
+    this.separation = new PdfARuleApplicability(
+      ["6.2.4.4-2"],
+      "No Separation colour space was encountered."
+    );
+    this.cmyk = new PdfARuleApplicability(
+      ["6.2.4.2-2"],
+      "No ICCBased CMYK colour space was encountered."
+    );
+  }
+
+  checks() {
+    return [
+      ...this.deviceN.checks(),
+      ...this.separation.checks(),
+      ...this.cmyk.checks(),
+    ];
+  }
+
+  unknown(path, detail = "A used colour space could not be resolved.") {
+    this.deviceN.unknown(path, detail);
+    this.separation.unknown(path, detail);
+    this.cmyk.unknown(path, detail);
+  }
+
+  async group(owner, resources, path) {
+    const group = this.host.get(owner, "Group");
+    if (absent(group)) {
+      return;
+    }
+    if (!(group instanceof Dict)) {
+      this.unknown(at(path, "Group"));
+      return;
+    }
+    const cs = this.host.get(group, "CS");
+    if (!absent(cs)) {
+      await this.use(cs, resources, at(path, "Group/CS"));
+    }
+  }
+
+  async device(device, resources, path, depth = 0) {
+    const name = device.substitute;
+    const value = this.host.resource(resources, "ColorSpace", name);
+    if (!absent(value)) {
+      await this.use(value, resources, at(path, name), depth + 1);
+    }
+  }
+
+  async use(raw, resources, path, depth = 0) {
+    if (--this.remaining < 0 || depth > MAX_DEPTH) {
+      this.unknown(path, "The colour space traversal limit was reached.");
+      return;
+    }
+    const host = this.host;
+    const space = host.resolve(raw);
+    if (space instanceof Name) {
+      if (space.name === "Pattern") {
+        return;
+      }
+      const device = DEVICES.get(space.name);
+      if (device) {
+        await this.device(device, resources, path, depth);
+      } else {
+        const target = host.resource(resources, "ColorSpace", space.name);
+        await this.use(target, resources, path, depth + 1);
+      }
+      return;
+    }
+    if (!Array.isArray(space)) {
+      this.unknown(path);
+      return;
+    }
+    const type = host.resolve(space[0]);
+    const nested = (value, key) =>
+      this.use(value, resources, at(path, key), depth + 1);
+    switch (type?.name) {
+      case "CalRGB":
+      case "CalGray":
+      case "Lab":
+        break;
+      case "Indexed":
+        await nested(space[1], "Base");
+        break;
+      case "Pattern":
+        if (space.length > 1) {
+          await nested(space[1], "Base");
+        }
+        break;
+      case "ICCBased": {
+        const stream = host.resolve(space[1]);
+        const header =
+          stream instanceof BaseStream ? await host.readProfile(stream) : null;
+        const n =
+          stream instanceof BaseStream ? host.get(stream.dict, "N") : null;
+        if (!CHANNELS.has(header?.space) || n !== CHANNELS.get(header.space)) {
+          this.cmyk.unknown(
+            path,
+            "The ICC data colour space and component count could not be confirmed."
+          );
+        } else if (header.space === "CMYK") {
+          this.cmyk.present(
+            path,
+            "ICCBased CMYK is used. Overprint mode remains unchecked."
+          );
+        }
+        break;
+      }
+      case "Separation":
+        this.separation.present(
+          path,
+          "A Separation colour space is used. Tint and alternate consistency remain unchecked."
+        );
+        await nested(space[2], "Alternate");
+        break;
+      case "DeviceN": {
+        this.deviceN.present(
+          path,
+          "A DeviceN colour space is used. Colourant limits and definitions remain unchecked."
+        );
+        await nested(space[2], "Alternate");
+        const attributes = host.resolve(space[4]);
+        if (absent(attributes)) {
+          break;
+        }
+        if (!(attributes instanceof Dict)) {
+          this.unknown(at(path, "Attributes"));
+          break;
+        }
+        const process = host.get(attributes, "Process");
+        if (!absent(process)) {
+          await nested(
+            process instanceof Dict ? host.get(process, "ColorSpace") : UNKNOWN,
+            "Process/ColorSpace"
+          );
+        }
+        const colorants = host.get(attributes, "Colorants");
+        if (colorants instanceof Dict) {
+          let index = 0;
+          for (const value of colorants.getRawValues()) {
+            await nested(value, "Colorants[" + index++ + "]");
+            if (this.remaining < 0) {
+              break;
+            }
+          }
+        } else if (!absent(colorants)) {
+          this.unknown(at(path, "Colorants"));
+        }
+        break;
+      }
+      default:
+        this.unknown(path);
+    }
+  }
+}
+
 class ColorInspection {
   constructor(xref) {
     this.xref = xref;
@@ -171,6 +337,7 @@ class ColorInspection {
     this.resourceNodes = new Set();
     this.forms = new Set();
     this.usedForms = new Set();
+    this.applicability = new ColorApplicability(this);
     this.output = null;
     this.pageUse = null;
     this.transparency = new TransparencyInspection(this, UNKNOWN);
@@ -209,6 +376,7 @@ class ColorInspection {
   }
 
   unavailable(path, detail) {
+    this.applicability.unknown(path, detail);
     this.unknown(path, detail);
     this.transparency.unknown(path, detail, !this.pageUse);
     this.useTransparency(UNKNOWN, path);
@@ -218,6 +386,10 @@ class ColorInspection {
     if (depth <= MAX_DEPTH && this.items-- > 0) {
       return true;
     }
+    this.applicability.unknown(
+      path,
+      "The color inspection reached its traversal limit."
+    );
     this.unknown(path, "The color inspection reached its traversal limit.");
     return false;
   }
@@ -711,6 +883,9 @@ class ColorInspection {
     const alternative = absent(raw)
       ? null
       : await this.color(raw, resources, at(path, device.substitute));
+    if (!absent(raw)) {
+      await this.applicability.use(raw, resources, at(path, device.substitute));
+    }
     const hasDefault =
       !alternative?.forbiddenDefault &&
       alternative?.components === device.components;
@@ -788,6 +963,36 @@ class ColorInspection {
     const type = this.get(obj.dict, "Subtype");
     if (isName(type, "Image")) {
       const mask = this.get(obj.dict, "ImageMask");
+      if (mask !== true) {
+        await this.applicability.use(
+          this.get(obj.dict, "ColorSpace"),
+          resources,
+          at(path, "ColorSpace")
+        );
+      }
+      const softMask = this.get(obj.dict, "SMask");
+      if (softMask instanceof BaseStream) {
+        const color = this.get(softMask.dict, "ColorSpace");
+        if (!isName(color, "DeviceGray")) {
+          await this.applicability.use(
+            color,
+            resources,
+            at(path, "SMask/ColorSpace")
+          );
+        }
+      }
+      if (
+        mask === UNKNOWN ||
+        !absent(this.get(obj.dict, "Alternates")) ||
+        (!absent(softMask) &&
+          (!(softMask instanceof BaseStream) ||
+            !absent(this.get(softMask.dict, "SMask"))))
+      ) {
+        this.applicability.unknown(
+          path,
+          "The image mask or alternate images could not be fully inspected."
+        );
+      }
       const ownMask = await this.transparency.image(
         obj.dict,
         resources,
@@ -796,6 +1001,13 @@ class ColorInspection {
       );
       const hardMask = this.get(obj.dict, "Mask");
       this.useTransparency(ownMask, path);
+      if (
+        hardMask === UNKNOWN ||
+        (hardMask instanceof BaseStream &&
+          this.get(hardMask.dict, "ImageMask") !== true)
+      ) {
+        this.applicability.unknown(at(path, "Mask"));
+      }
       if (hardMask === UNKNOWN) {
         this.useTransparency(UNKNOWN, path);
       }
@@ -857,6 +1069,7 @@ class ColorInspection {
       } else if (state.maskSubtype === "Luminosity") {
         kind = "luminosity-mask";
       }
+      await this.applicability.group(obj.dict, local, path);
       const group = await this.transparency.group(obj.dict, local, path, kind);
       const child = { ...state, maskSubtype: null, inheritedResources };
       if (group.status !== "absent") {
@@ -939,6 +1152,11 @@ class ColorInspection {
           state = stack.pop();
         } else if (Object.hasOwn(SHORTCUTS, op)) {
           const kind = op === op.toUpperCase() ? "stroke" : "fill";
+          await this.applicability.device(
+            DEVICES.get(SHORTCUTS[op]),
+            resources,
+            location
+          );
           state[kind] = args.every(Number.isFinite)
             ? {
                 device: DEVICES.get(SHORTCUTS[op]),
@@ -947,10 +1165,19 @@ class ColorInspection {
               }
             : UNKNOWN;
         } else if (op === "cs" || op === "CS") {
+          await this.applicability.use(args[0], resources, location);
           const color = await this.color(args[0], resources, location);
           state[op === "cs" ? "fill" : "stroke"] = color?.device
             ? { ...color, inheritedResources: state.inheritedResources }
             : color;
+        } else if (
+          (op === "scn" || op === "SCN") &&
+          args.at(-1) instanceof Name
+        ) {
+          this.applicability.unknown(
+            location,
+            "Pattern content is outside this inspection."
+          );
         } else if (["m", "l", "c", "v", "y", "re"].includes(op)) {
           hasPath = true;
         } else if (op === "n" || FILL.has(op) || STROKE.has(op)) {
@@ -969,6 +1196,16 @@ class ColorInspection {
           await this.xobject(obj, resources, state, location, depth + 1);
         } else if (op === "sh") {
           await this.composite(state, "fill", location, depth);
+          const shading =
+            args[0] instanceof Name
+              ? this.resource(resources, "Shading", args[0].name)
+              : UNKNOWN;
+          const dict = shading instanceof BaseStream ? shading.dict : shading;
+          await this.applicability.use(
+            dict instanceof Dict ? this.get(dict, "ColorSpace") : UNKNOWN,
+            resources,
+            at(location, "ColorSpace")
+          );
           this.unknown(location, "Shading colors are outside this inspection.");
         } else if (op === "BT" || op === "ET") {
           if (inText === (op === "BT")) {
@@ -1015,6 +1252,9 @@ class ColorInspection {
               location
             );
             const mask = delta.mask;
+            if (mask === UNKNOWN) {
+              this.applicability.unknown(at(location, "SMask"));
+            }
             if (mask && mask !== UNKNOWN) {
               // The mask source is evaluated with the graphics state at gs.
               mask.sourceState = {
@@ -1145,6 +1385,7 @@ class ColorInspection {
       masks: new Set(),
     };
     try {
+      await this.applicability.group(node, resources, path);
       const group = await this.transparency.group(
         node,
         resources,
@@ -1251,6 +1492,12 @@ class ColorInspection {
     }
     // PDF/A permits only the normal appearance here. The document rules
     // inspect additional appearance keys separately.
+    if (!absent(this.get(ap, "R")) || !absent(this.get(ap, "D"))) {
+      this.applicability.unknown(
+        path,
+        "Additional annotation appearances are outside this inspection."
+      );
+    }
     const normal = this.get(ap, "N");
     path = at(path, "N");
     if (!(normal instanceof Dict)) {
@@ -1347,15 +1594,18 @@ class ColorInspection {
 
   finish() {
     return {
-      checks: RULES.map(
-        id =>
-          this.results.get(id) ?? {
-            id,
-            status: "not-applicable",
-            location: "",
-            detail: "No applicable color evidence in the inspected scope.",
-          }
-      ),
+      checks: [
+        ...RULES.map(
+          id =>
+            this.results.get(id) ?? {
+              id,
+              status: "not-applicable",
+              location: "",
+              detail: "No applicable color evidence in the inspected scope.",
+            }
+        ),
+        ...this.applicability.checks(),
+      ],
       counts: this.counts,
     };
   }
@@ -1371,6 +1621,10 @@ async function inspectPdfAGraphics(xref, trusted) {
   const catalog =
     trusted && !xref.encrypt ? inspection.get(xref.trailer, "Root") : null;
   if (!(catalog instanceof Dict)) {
+    inspection.applicability.unknown(
+      "/Root",
+      "The original document color objects could not be established."
+    );
     inspection.unknown(
       "/Root",
       "The original document color objects could not be established.",

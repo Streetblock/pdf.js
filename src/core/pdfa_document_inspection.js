@@ -17,6 +17,7 @@ import { CIRCULAR_REF, Dict, isName, Name, Ref } from "./primitives.js";
 import { BaseStream } from "./base_stream.js";
 import { inspectPdfAOptionalContentGroups } from "./pdfa_object_inspection.js";
 import { MissingDataException } from "./core_utils.js";
+import { PdfARuleApplicability } from "./pdfa_rule_applicability.js";
 import { stringToPDFString } from "./string_utils.js";
 
 const MAX_DEPTH = 48;
@@ -26,6 +27,9 @@ const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
 const DOCUMENT_METADATA = "6.6.2.1-1";
 const PERMISSIONS = "6.1.12-1";
 const SIGNATURE_REFERENCES = "6.1.12-2";
+// These three pending rules have the same trigger, a signature field value.
+const SIGNATURE_RULES = ["6.4.3-1", "6.4.3-2", "6.4.3-3"];
+const NON_SIGNATURE_TYPES = new Set(["Btn", "Tx", "Ch"]);
 const PAGE_BOX_SIZE = "6.1.13-11";
 const MIN_PAGE_EXTENT = 3;
 const MAX_PAGE_EXTENT = 14400;
@@ -41,12 +45,14 @@ const NEED_APPEARANCES = "6.4.1-3";
 const XFA = "6.4.2-1";
 const NEEDS_RENDERING = "6.4.2-2";
 const FORM_FIELD_RULES = [
+  SIGNATURE_RULES,
   "6.4.1-1",
   "6.4.1-2",
   ...APPEARANCE_TYPES,
   ...ACTION_RULES,
 ];
 const ANNOTATION_RULES = [
+  SIGNATURE_RULES,
   "PDF-ANNOTATION",
   "6.3.1-1",
   "6.3.2-1",
@@ -194,6 +200,11 @@ class PdfADocumentInspection {
     this.nameNodes = new Set();
     this.outlineItems = new Set();
     this.formFields = new Set();
+    this.signatureWidgets = new Map();
+    this.signatureScope = new PdfARuleApplicability(
+      SIGNATURE_RULES,
+      "No signature field with a signature dictionary was found."
+    );
     this.docMDP = false;
     this.signatures = new Set();
     this.counts = {
@@ -225,6 +236,10 @@ class PdfADocumentInspection {
 
   unknown(ids, location, detail) {
     for (const id of ids) {
+      if (id === SIGNATURE_RULES) {
+        this.signatureScope.unknown(location, detail);
+        continue;
+      }
       this.note(id, "unknown", location, detail);
     }
   }
@@ -337,6 +352,15 @@ class PdfADocumentInspection {
     this.catalogNames(catalog.getRaw("Names"), `${path}/Names`);
     this.outlines(catalog.getRaw("Outlines"), `${path}/Outlines`);
     this.acroForm(catalog.getRaw("AcroForm"), `${path}/AcroForm`);
+    for (const [widget, location] of this.signatureWidgets) {
+      if (!this.formFields.has(widget)) {
+        this.signatureScope.unknown(
+          location,
+          "A possible signature widget is missing from the field tree."
+        );
+        break;
+      }
+    }
     this.optionalContent(
       catalog.getRaw("OCProperties"),
       `${path}/OCProperties`
@@ -352,7 +376,7 @@ class PdfADocumentInspection {
     path = referenceLocation(`${path}/Perms`, raw);
     if (!(perms instanceof Dict)) {
       this.unknown(
-        [PERMISSIONS, SIGNATURE_REFERENCES],
+        [PERMISSIONS, SIGNATURE_REFERENCES, SIGNATURE_RULES],
         path,
         "The permissions dictionary could not be read."
       );
@@ -370,6 +394,18 @@ class PdfADocumentInspection {
       }
       if (key !== "UR3" && key !== "DocMDP") {
         this.forbidEntry(PERMISSIONS, perms, key, path);
+      }
+    }
+    // ISO 19005-3, 6.4.3 requires even certification and usage rights
+    // signatures to be specified through signature fields. A permission
+    // alone cannot establish that link, nor may we assert absence.
+    for (const key of ["DocMDP", "UR3", "UR"]) {
+      const value = perms.getRaw(key);
+      if (!isAbsent(this.resolve(value, true))) {
+        this.signatureScope.unknown(
+          referenceLocation(`${path}/${key}`, value),
+          "A permission signature could not be confirmed in the field tree."
+        );
       }
     }
     const mdp = this.resolve(perms.getRaw("DocMDP"), true);
@@ -810,7 +846,16 @@ class PdfADocumentInspection {
     this.annotationFlags(dict, subtype, path);
     this.annotationAppearance(dict, subtype, path);
     if (isName(subtype, "Widget")) {
+      const fieldType = this.resolve(dict.getRaw("FT"), true);
+      if (
+        !NON_SIGNATURE_TYPES.has(fieldType?.name) &&
+        (!isAbsent(dict.getRaw("Parent")) || !isAbsent(dict.getRaw("V")))
+      ) {
+        this.signatureWidgets.set(dict, path);
+      }
       this.forbidActions("6.4.1-1", dict, ["A", "AA"], path);
+    } else if (!(subtype instanceof Name)) {
+      this.signatureScope.unknown(path, "Cannot exclude a signature widget.");
     }
     this.actionEntry(dict, "A", path);
     this.additionalActions(dict, path);
@@ -1685,7 +1730,39 @@ class PdfADocumentInspection {
     this.fields(form.getRaw("Fields"), `${path}/Fields`, 0);
   }
 
-  fields(raw, path, depth, inheritedType = null) {
+  // ISO 32000-1, Table 220 and 12.7.4.5: /FT and /V are inheritable.
+  // An empty signature field is not a signature. A dictionary is sufficient
+  // to trigger all three rules even with missing or malformed /Contents.
+  signatureField(field, location, parent) {
+    const type = this.resolve(field.getRaw("FT"), true) ?? parent?.type;
+    const raw = field.getRaw("V") ?? parent?.value;
+    const linked =
+      parent?.linked !== false &&
+      (this.resolve(field.getRaw("Parent"), true) ?? null) ===
+        (parent?.field ?? null);
+    if (!linked) {
+      this.signatureScope.unknown(location, "Conflicting form field ancestry.");
+    } else if (isName(type, "Sig")) {
+      const value = this.resolve(raw, true);
+      const path = referenceLocation(`${location}/V`, raw);
+      if (value instanceof Dict) {
+        this.signatureScope.present(
+          path,
+          "Signature field value found. Byte range and PKCS#7 checks are pending."
+        );
+      } else if (!isAbsent(value)) {
+        this.signatureScope.unknown(path, "Unreadable signature field value.");
+      }
+    } else if (
+      !NON_SIGNATURE_TYPES.has(type?.name) &&
+      (!isAbsent(raw) || !isAbsent(type))
+    ) {
+      this.signatureScope.unknown(location, "Unresolved form field type.");
+    }
+    return { field, type, value: raw, linked };
+  }
+
+  fields(raw, path, depth, parent = null) {
     const rules = this.docMDP
       ? [...FORM_FIELD_RULES, SIGNATURE_REFERENCES]
       : FORM_FIELD_RULES;
@@ -1713,12 +1790,10 @@ class PdfADocumentInspection {
         continue;
       }
       this.formFields.add(field);
-      const fieldType = this.docMDP
-        ? (this.resolve(field.getRaw("FT"), true) ?? inheritedType)
-        : null;
-      if (isName(fieldType, "Sig")) {
+      const scope = this.signatureField(field, location, parent);
+      if (this.docMDP && isName(scope.type, "Sig")) {
         this.signatureReferences(field.getRaw("V"), location + "/V");
-      } else if (fieldType === UNREADABLE) {
+      } else if (this.docMDP && scope.type === UNREADABLE) {
         this.unknown(
           [SIGNATURE_REFERENCES],
           location + "/FT",
@@ -1752,21 +1827,22 @@ class PdfADocumentInspection {
       }
       const kids = field.getRaw("Kids");
       if (!isAbsent(kids)) {
-        this.fields(kids, `${location}/Kids`, depth + 1, fieldType);
+        this.fields(kids, `${location}/Kids`, depth + 1, scope);
       }
     }
   }
 
   finish() {
     return {
-      checks: ALL_RULES.map(
-        id =>
-          this.checks.get(id) || {
-            id,
-            status: "not-applicable",
-            location: "",
-            detail: "No applicable object in the inspected document graph.",
-          }
+      checks: ALL_RULES.flatMap(id =>
+        id === SIGNATURE_RULES
+          ? this.signatureScope.checks()
+          : this.checks.get(id) || {
+              id,
+              status: "not-applicable",
+              location: "",
+              detail: "No applicable object in the inspected document graph.",
+            }
       ),
       counts: this.counts,
     };
