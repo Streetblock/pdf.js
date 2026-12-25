@@ -2062,6 +2062,7 @@ class PdfAFontInspection {
   async showType3(name, font, state, path, depth, info, code) {
     const procedures = this.field(font, "CharProcs");
     if (!(procedures instanceof Dict)) {
+      this.cidLimit.unknown(path, "The glyph programs could not be inspected.");
       this.note(
         EMBEDDED,
         procedures === UNKNOWN ? "unknown" : "fail",
@@ -2082,6 +2083,7 @@ class PdfAFontInspection {
     );
     const procedure = name ? this.field(procedures, name) : UNKNOWN;
     if (procedure === UNKNOWN) {
+      this.cidLimit.unknown(path, "The selected glyph program is unresolved.");
       this.unknown(path, "The Type 3 glyph could not be resolved.", [
         GLYPH,
         GLYPH_WIDTH,
@@ -2109,6 +2111,10 @@ class PdfAFontInspection {
     const bytes = await this.bytes(procedure);
     checkGlyphWidth(this, info, path, code, null, type3Width(bytes));
     if (!bytes?.length) {
+      this.cidLimit.unknown(
+        path,
+        "The selected glyph program could not be read."
+      );
       this.unknown(path, "The Type 3 glyph procedure could not be read.", [
         GLYPH,
       ]);
@@ -2152,6 +2158,10 @@ class PdfAFontInspection {
     const type3 = isName(info.type, "Type3");
     const composite = isName(info.type, "Type0");
     const visible = mode !== 3 && mode !== UNKNOWN;
+    if (type3 && !visible) {
+      // Tr 3 is not evidence that a Type 3 procedure contains no text.
+      this.cidLimit.unknown(path, "Nested Type 3 text was not inspected.");
+    }
     // Rendering mode 3 exempts embedding and glyph presence, not Encoding.
     if (isName(info.type, "TrueType")) {
       await this.checkTrueType(info, path, visible);
@@ -2215,6 +2225,12 @@ class PdfAFontInspection {
       }
       for (let i = 0; i < text.length;) {
         if (this.counts.glyphs >= MAX_GLYPHS) {
+          if (type3) {
+            this.cidLimit.unknown(
+              path,
+              "The glyph traversal limit was reached."
+            );
+          }
           this.unknown(
             path,
             "The number of inspected character codes was limited.",

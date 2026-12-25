@@ -1281,14 +1281,21 @@ class ColorInspection {
           if (
             (Array.isArray(shown) ? shown : [shown]).some(
               item => typeof item === "string" && item.length
-            ) &&
-            state.mode !== 3 &&
-            state.mode !== 7
+            )
           ) {
             const font = state.font;
             const subtype =
               font instanceof Dict ? this.get(font, "Subtype") : null;
-            if (
+            // Text rendering modes do not suppress a Type 3 glyph program
+            // (ISO 32000-1, 9.3.6). Its colour operators remain uninspected.
+            if (state.mode === 3 || state.mode === 7) {
+              if (!(subtype instanceof Name) || isName(subtype, "Type3")) {
+                this.applicability.unknown(
+                  location,
+                  "Type 3 colour operations could not be excluded."
+                );
+              }
+            } else if (
               state.mode === UNKNOWN ||
               !(subtype instanceof Name) ||
               isName(subtype, "Type3")
