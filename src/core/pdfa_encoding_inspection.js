@@ -273,6 +273,8 @@ function readPdfAEncodingCMap(bytes, parent = null, parentName = null) {
   const literalEnds = [];
   let name = null;
   let declaredCidSystem;
+  let writingMode;
+  let dictionaryDepth = 0;
   let usesParent = false;
   let seenSection = false;
   let seenMapping = false;
@@ -284,6 +286,20 @@ function readPdfAEncodingCMap(bytes, parent = null, parentName = null) {
       if (literalEnds.pop() !== token) {
         return null;
       }
+    } else if (token === "begin" && !literalEnds.length) {
+      dictionaryDepth++;
+    } else if (token === "end" && !literalEnds.length) {
+      dictionaryDepth--;
+    } else if (token === "/WMode" && !literalEnds.length && !dictionaryDepth) {
+      // Only a unique literal assignment is evidence. Dynamic definitions
+      // and duplicates leave the comparison open without losing the map.
+      const value = tokens[i + 1];
+      writingMode =
+        writingMode === undefined &&
+        tokens[i + 2] === "def" &&
+        /^[+-]?\d+$/.test(value)
+          ? Number(value)
+          : null;
     } else if (token === "/CIDSystemInfo" && !literalEnds.length) {
       declaredCidSystem =
         declaredCidSystem === undefined
@@ -400,7 +416,34 @@ function readPdfAEncodingCMap(bytes, parent = null, parentName = null) {
     parent?.ordering ?? null
   );
   lookup.declaredCidSystem = declaredCidSystem;
+  if (dictionaryDepth) {
+    writingMode = null;
+  }
+  lookup.writingMode = writingMode === undefined ? 0 : writingMode;
   return lookup;
+}
+
+// ISO 32000-1, Table 120. An omitted WMode defaults to horizontal
+// writing. Compare the embedded Encoding with its own dictionary only.
+function checkPdfACMapWMode(map, dictionaryMode) {
+  const mode = dictionaryMode ?? 0;
+  if (typeof mode === "symbol" || !Number.isInteger(map?.writingMode)) {
+    return {
+      status: "unknown",
+      detail: "The original Encoding CMap writing modes could not be compared.",
+    };
+  }
+  if ((mode !== 0 && mode !== 1) || mode !== map.writingMode) {
+    return {
+      status: "fail",
+      detail:
+        "The Encoding CMap dictionary and stream must have the same WMode (0 or 1).",
+    };
+  }
+  return {
+    status: "pass",
+    detail: `The Encoding CMap dictionary and stream agree on WMode ${mode}.`,
+  };
 }
 
 // The packed reader preserves the encoded source width. The general CMap
@@ -502,6 +545,7 @@ async function readPdfANamedEncodingCMap(
 }
 
 export {
+  checkPdfACMapWMode,
   cmapRangesOverlap,
   codeInCMapRange,
   readCMapCode,

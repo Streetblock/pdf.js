@@ -400,6 +400,7 @@ function readType1Header(bytes, length1, requireFontName = false) {
         encoding: names,
         fontBBox,
         fontMatrix,
+        metricsOverride: keys.has("/Metrics") || keys.has("/Metrics2"),
         paintType,
         // Complex known OtherSubrs rely on PostScript's standard operator
         // names. An extra font dictionary key leaves that evidence open
@@ -901,6 +902,36 @@ function readPdfAType1Glyphs(bytes, length1, length2, length3) {
   return program && new Set(program.glyphs.keys());
 }
 
+// Adobe Type 1 Font Format §6.4 specifies a displacement vector for
+// hsbw and sbw. A simple PDF font records its horizontal component in
+// thousandths of text space. Bearings and matrix translation affect the
+// origin, never the displacement. Use only a verified CharString result.
+function pdfAType1Width(
+  { fontMatrix, metricsOverride },
+  { metrics, metricBounds }
+) {
+  if (!fontMatrix || metricsOverride) {
+    return null;
+  }
+  const [a, b, c, d] = fontMatrix;
+  const determinant = a * d - b * c;
+  if (
+    !Number.isFinite(determinant) ||
+    determinant === 0 ||
+    metricBounds.wx[0] !== metricBounds.wx[1] ||
+    metricBounds.wy[0] !== metricBounds.wy[1]
+  ) {
+    return null;
+  }
+  // Only horizontal advances can be corroborated by the single value
+  // in a simple font's Widths array (ISO 32000-1, Tables 111 and 112).
+  if (1000 * b * metrics.wx + 1000 * d * metrics.wy !== 0) {
+    return null;
+  }
+  const width = 1000 * a * metrics.wx + 1000 * c * metrics.wy;
+  return Number.isFinite(width) ? width : null;
+}
+
 function readCffIndex(bytes, view, offset) {
   const count = view.getUint16(offset);
   if (!count) {
@@ -1009,7 +1040,9 @@ function readCffCharset(bytes, view, offset, count, stringIndex) {
     ];
     return count <= charset.length ? { glyphs: charset.slice(0, count) } : null;
   }
-  const glyphs = [".notdef"];
+  // CFF §18. In a CID-keyed charset the values are CIDs instead of
+  // string IDs. GID 0 is implicit in both kinds of charset.
+  const glyphs = [stringIndex ? ".notdef" : 0];
   const names = new Set(glyphs);
   let at = offset;
   const format = bytes[at++];
@@ -1030,7 +1063,7 @@ function readCffCharset(bytes, view, offset, count, stringIndex) {
       return null;
     }
     for (let sid = first; sid <= first + extra; sid++) {
-      const name = cffGlyphName(sid, stringIndex);
+      const name = stringIndex ? cffGlyphName(sid, stringIndex) : sid;
       if (!name || names.has(name)) {
         return null;
       }
@@ -1107,7 +1140,7 @@ function readCffEncoding(bytes, view, offset, glyphs, stringIndex) {
   return { names, end: at };
 }
 
-function readType1CProgram(bytes) {
+function readType1CProgram(bytes, cidKeyed = false) {
   const headerSize = bytes[2];
   if (
     bytes[0] !== 1 ||
@@ -1132,12 +1165,11 @@ function readType1CProgram(bytes) {
   if (
     !subrIndex ||
     !dict ||
-    dict.has(0x0c1e) ||
+    dict.has(0x0c1e) !== cidKeyed ||
     dict.has(0x0c14) ||
     dict.has(0x0c15)
   ) {
-    // CID-keyed fonts, synthetic sources and executable PostScript metadata
-    // cannot supply a native Type 1 encoding through this path.
+    // Never interpret a CID-keyed font as a native Type 1 encoding.
     return null;
   }
   function offset(op, builtin, fallback) {
@@ -1153,7 +1185,7 @@ function readType1CProgram(bytes) {
       ? value
       : null;
   }
-  const charsetOffset = offset(15, 2, 0);
+  const charsetOffset = cidKeyed ? offset(15, -1, null) : offset(15, 2, 0);
   const encodingOffset = offset(16, 1, 0);
   const charStringsOffset = offset(17, -1, null);
   if (
@@ -1172,20 +1204,81 @@ function readType1CProgram(bytes) {
     view,
     charsetOffset,
     charStrings.count,
-    stringIndex
+    cidKeyed ? null : stringIndex
   );
-  const encoding =
-    charset &&
-    readCffEncoding(bytes, view, encodingOffset, charset.glyphs, stringIndex);
-  if (!encoding) {
+  if (!charset) {
     return null;
   }
   const ranges = [[charStringsOffset, charStrings.end]];
   if (charset.end !== undefined) {
     ranges.push([charsetOffset, charset.end]);
   }
-  if (encoding.end !== undefined) {
-    ranges.push([encodingOffset, encoding.end]);
+  let encoding;
+  if (cidKeyed) {
+    // Read the original CID inventory only. Glyph programs and metrics
+    // require a separate interpretation of the font dictionaries.
+    const ros = dict.get(0x0c1e);
+    const fdArray = offset(0x0c24, -1, null);
+    const fdSelect = offset(0x0c25, -1, null);
+    if (
+      ros.length !== 3 ||
+      !ros.every(value => Number.isInteger(value) && value >= 0) ||
+      ros[0] >= CFFStandardStrings.length + stringIndex.count ||
+      ros[1] >= CFFStandardStrings.length + stringIndex.count ||
+      dict.has(16) ||
+      fdArray === null ||
+      fdSelect === null
+    ) {
+      return null;
+    }
+    const fonts = readCffIndex(bytes, view, fdArray);
+    if (!fonts?.nonEmpty || fonts.count > 256) {
+      return null;
+    }
+    let at = fdSelect;
+    const format = bytes[at++];
+    if (format === 0) {
+      for (let i = 0; i < charStrings.count; i++) {
+        if (view.getUint8(at++) >= fonts.count) {
+          return null;
+        }
+      }
+    } else if (format === 3) {
+      const count = view.getUint16(at);
+      at += 2;
+      if (!count || count > charStrings.count || view.getUint16(at) !== 0) {
+        return null;
+      }
+      for (let i = 0; i < count; i++, at += 3) {
+        if (
+          view.getUint8(at + 2) >= fonts.count ||
+          view.getUint16(at) >= view.getUint16(at + 3)
+        ) {
+          return null;
+        }
+      }
+      if (view.getUint16(at) !== charStrings.count) {
+        return null;
+      }
+      at += 2;
+    } else {
+      return null;
+    }
+    ranges.push([fdArray, fonts.end], [fdSelect, at]);
+  } else {
+    encoding = readCffEncoding(
+      bytes,
+      view,
+      encodingOffset,
+      charset.glyphs,
+      stringIndex
+    );
+    if (!encoding) {
+      return null;
+    }
+    if (encoding.end !== undefined) {
+      ranges.push([encodingOffset, encoding.end]);
+    }
   }
   const privateDict = dict.get(18);
   if (privateDict) {
@@ -1207,7 +1300,7 @@ function readType1CProgram(bytes) {
   ranges.sort((first, second) => first[0] - second[0]);
   return ranges.some(([start], i) => i > 0 && start < ranges[i - 1][1])
     ? null
-    : { encoding: encoding.names, glyphs: charset.glyphs };
+    : { encoding: encoding?.names, glyphs: charset.glyphs };
 }
 
 function openTypeCff(bytes) {
@@ -1260,14 +1353,14 @@ function openTypeCff(bytes) {
     : null;
 }
 
-function readPdfACffProgram(bytes, format) {
+function readPdfACffProgram(bytes, format, cidKeyed = false) {
   try {
-    if (format === "Type1C") {
-      return readType1CProgram(bytes);
+    if (format === (cidKeyed ? "CIDFontType0C" : "Type1C")) {
+      return readType1CProgram(bytes, cidKeyed);
     }
     if (format === "OpenType") {
       const cff = openTypeCff(bytes);
-      return cff && readType1CProgram(cff);
+      return cff && readType1CProgram(cff, cidKeyed);
     }
     return null;
   } catch (error) {
@@ -1287,6 +1380,7 @@ function readPdfAType1Encoding(bytes, format, length1) {
 }
 
 export {
+  pdfAType1Width,
   readPdfACffProgram,
   readPdfAType1Encoding,
   readPdfAType1Glyphs,

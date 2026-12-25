@@ -68,7 +68,7 @@ function readPdfANativeTrueType(bytes, { symbolic }) {
         ? { present: false }
         : null;
     }
-    return { present: gid !== 0, notdef: gid === 0 };
+    return { gid, present: gid !== 0, notdef: gid === 0 };
   };
 }
 
@@ -101,6 +101,7 @@ function readPdfATrueType(bytes, { names, nativeEncoding, implicitBase }) {
       // Never strip suffixes or synthesize a Unicode value from the name.
       const gid = mapping.postGlyphIndex(name);
       return {
+        gid,
         present: gid === null ? undefined : gid !== 0,
         unicodeStatus: adobeName ? "unknown" : "fail",
       };
@@ -119,6 +120,7 @@ function readPdfATrueType(bytes, { names, nativeEncoding, implicitBase }) {
     return gid === null
       ? unknown
       : {
+          gid,
           present: gid !== 0,
           unicodeStatus: gid ? "pass" : "fail",
         };

@@ -22,6 +22,7 @@ import {
   checkCidSystemInfo,
   checkCidTrueTypeRepertoire,
   checkFontRepertoire,
+  checkNonSymbolicTrueTypeCmap,
   checkSymbolicTrueTypeCmap,
   checkSymbolicTrueTypeEncoding,
   checkTrueTypeEncoding,
@@ -31,6 +32,16 @@ import {
   readTrueTypeRepertoire,
   supportsCidRepertoire,
 } from "../../packages/pdfa-validator/index.js";
+import {
+  checkGlyphWidth,
+  GLYPH_WIDTH,
+  type3Width,
+} from "./pdfa_width_inspection.js";
+import {
+  checkPdfACMapWMode,
+  readPdfAEncodingCMap,
+  readPdfANamedEncodingCMap,
+} from "./pdfa_encoding_inspection.js";
 import {
   CIRCULAR_REF,
   Cmd,
@@ -48,17 +59,18 @@ import {
   WinAnsiEncoding,
 } from "./encodings.js";
 import { getGlyphsUnicode, isAdobeGlyphName } from "./glyphlist.js";
+import {
+  inspectPdfAFontSubset,
+  SUBSET_RULES,
+} from "./pdfa_font_subset_inspection.js";
 import { Lexer, Parser } from "./parser.js";
 import {
+  pdfAType1Width,
   readPdfACffProgram,
   readPdfAType1Encoding,
   readPdfAType1Glyphs,
   readPdfAType1Program,
 } from "./pdfa_type1_inspection.js";
-import {
-  readPdfAEncodingCMap,
-  readPdfANamedEncodingCMap,
-} from "./pdfa_encoding_inspection.js";
 import {
   readPdfANativeTrueType,
   readPdfATrueType,
@@ -97,18 +109,21 @@ const DICTIONARY_RULES = [
   WIDTHS,
   PROGRAM_SUBTYPE,
   CID_TO_GID,
+  ...SUBSET_RULES,
 ];
 const CID_SYSTEM = "6.2.11.3.1-1";
 const CMAP_EMBEDDED = "6.2.11.3.3-1";
+const CMAP_WMODE = "6.2.11.3.3-2";
 const CMAP_REFERENCE = "6.2.11.3.3-3";
-const CID_RULES = [CID_SYSTEM, CMAP_EMBEDDED, CMAP_REFERENCE];
+const CID_RULES = [CID_SYSTEM, CMAP_EMBEDDED, CMAP_WMODE, CMAP_REFERENCE];
 const EMBEDDED = "6.2.11.4.1-1";
 const REPERTOIRE = "PDF-FONT-REPERTOIRE";
 const GLYPH = "6.2.11.4.1-2";
+const TTF_CMAP = "6.2.11.6-1";
 const TTF_ENCODING = "6.2.11.6-2";
 const SYMBOLIC_ENCODING = "6.2.11.6-3";
 const SYMBOLIC_CMAP = "6.2.11.6-4";
-const TTF_RULES = [TTF_ENCODING, SYMBOLIC_ENCODING, SYMBOLIC_CMAP];
+const TTF_RULES = [TTF_CMAP, TTF_ENCODING, SYMBOLIC_ENCODING, SYMBOLIC_CMAP];
 const NOTDEF = "6.2.11.8-1";
 const UNICODE = "6.2.11.7.2-1";
 const UNICODE_VALUE = "6.2.11.7.2-2";
@@ -116,7 +131,7 @@ const UNICODE_RULES = [UNICODE, UNICODE_VALUE];
 const FORBIDDEN_UNICODE_VALUES = ["\u0000", "\uFEFF", "\uFFFE"];
 const ENCODING_RULES = [...CID_RULES, ...TTF_RULES];
 const TEXT_RULES = [...ENCODING_RULES, NOTDEF, ...UNICODE_RULES];
-const RULES = [EMBEDDED, GLYPH, ...TEXT_RULES];
+const RULES = [EMBEDDED, GLYPH, GLYPH_WIDTH, ...TEXT_RULES];
 const ALL_RULES = [...DICTIONARY_RULES, ...RULES];
 const UNKNOWN = Symbol("unknown");
 const RANK = { "not-applicable": 0, pass: 1, unknown: 2, fail: 3 };
@@ -171,6 +186,15 @@ class PdfAFontInspection {
     this.namedEncodingMaps = new Map();
     this.cidUnicodeTables = new Map();
     this.type1Budget = { remaining: MAX_TYPE1_OPERATIONS };
+    this.widthBudget = MAX_GLYPHS;
+    this.subsetBudget = {
+      decoded: new Map(),
+      byRef: true,
+      inputBytes: TOTAL_BYTES,
+      remaining: TOTAL_BYTES,
+      parseBytes: TOTAL_BYTES,
+      glyphs: MAX_GLYPHS,
+    };
     this.fonts = new Map();
     this.checkedDictionaries = new Set();
     this.visits = 0;
@@ -583,7 +607,7 @@ class PdfAFontInspection {
             }
             // Text showing selects a font even for an empty string or Tr 3.
             // Merely declaring a resource or setting Tf does not use it.
-            this.checkFontDictionary(state.font, path + "/" + op);
+            await this.checkFontDictionary(state.font, path + "/" + op);
             if (strings.some(item => item.length > 0)) {
               await this.show(strings, state, path + "/" + op, depth);
             }
@@ -889,6 +913,8 @@ class PdfAFontInspection {
     }
 
     const { dict } = encoding;
+    const wmode = checkPdfACMapWMode(encodingMap, this.field(dict, "WMode"));
+    this.note(CMAP_WMODE, wmode.status, path + "/Encoding/WMode", wmode.detail);
     const external = this.field(dict, "F");
     const verified =
       absent(external) &&
@@ -1073,7 +1099,7 @@ class PdfAFontInspection {
     }
   }
 
-  checkFontDictionary(font, path, descendant = false) {
+  async checkFontDictionary(font, path, descendant = false) {
     if (
       !(font instanceof Dict) ||
       this.checkedDictionaries.size >= MAX_VISITS
@@ -1129,6 +1155,7 @@ class PdfAFontInspection {
         LAST_CHAR,
         WIDTHS,
         CID_TO_GID,
+        ...SUBSET_RULES,
       ]);
     } else if (simple) {
       // Only canonical Type 1 names qualify. The renderer also substitutes
@@ -1148,11 +1175,12 @@ class PdfAFontInspection {
       }
     }
     this.checkProgramEntries(font, path, cidType2);
+    await inspectPdfAFontSubset(this, font, path);
     if (composite && !descendant) {
       const children = this.field(font, "DescendantFonts");
       const childPath = path + "/DescendantFonts";
       if (Array.isArray(children) && children.length === 1) {
-        this.checkFontDictionary(
+        await this.checkFontDictionary(
           this.resolve(children[0]),
           childPath + "[0]",
           true
@@ -1161,7 +1189,14 @@ class PdfAFontInspection {
         this.unknown(
           childPath,
           "A unique descendant font could not be established.",
-          [FONT_TYPE, FONT_SUBTYPE, BASE_FONT, PROGRAM_SUBTYPE, CID_TO_GID]
+          [
+            FONT_TYPE,
+            FONT_SUBTYPE,
+            BASE_FONT,
+            PROGRAM_SUBTYPE,
+            CID_TO_GID,
+            SUBSET_RULES[1],
+          ]
         );
       }
     }
@@ -1398,7 +1433,8 @@ class PdfAFontInspection {
               if (programPresent) {
                 status = "pass";
                 if (
-                  (info.usesNativeType1 ||
+                  (trueType ||
+                    info.usesNativeType1 ||
                     info.nonSymbolic ||
                     info.inspectSimpleGlyphs ||
                     info.inspectRepertoire) &&
@@ -1590,7 +1626,7 @@ class PdfAFontInspection {
     }
   }
 
-  async checkTrueType(info, path) {
+  async checkTrueType(info, path, visible) {
     if (info.symbolic) {
       if (info.trueType === undefined) {
         const { source, status } = await this.embedded(info);
@@ -1642,6 +1678,20 @@ class PdfAFontInspection {
         hasWindowsUnicode,
       });
       info.trueType = { reader, finding };
+    }
+    if (visible && !info.trueType.checkedCmap) {
+      info.trueType.checkedCmap = true;
+      const { source, status } = info.program;
+      if (source) {
+        const cmap = checkNonSymbolicTrueTypeCmap(source.bytes);
+        this.note(TTF_CMAP, cmap.status, path, cmap.detail);
+      } else if (status !== "fail") {
+        this.unknown(
+          path,
+          "The original TrueType program could not be inspected.",
+          [TTF_CMAP]
+        );
+      }
     }
     const { status, detail } = info.trueType.finding;
     this.note(TTF_ENCODING, status, path, detail);
@@ -1733,10 +1783,11 @@ class PdfAFontInspection {
       const notdef = name === ".notdef";
       const glyph = program?.glyphs.get(name);
       const present = program ? !notdef && glyph !== undefined : undefined;
-      let outline;
+      let evidence;
       if (present && inspectOutline) {
         if (!outlineByName.has(name)) {
           let boundsStatus = "pass";
+          let width = null;
           const fontBBox =
             program.paintType === 0 && program.fontBBox?.some(value => value)
               ? program.fontBBox
@@ -1748,21 +1799,25 @@ class PdfAFontInspection {
               ...options,
               inspectSeac: args =>
                 inspectPdfAType1Seac(args, program, inspectComponent),
-              onOutline: fontBBox
-                ? glyphOutline => {
-                    boundsStatus = checkType1OutlineBounds(
-                      fontBBox,
-                      glyphOutline
-                    );
-                  }
-                : undefined,
+              onOutline: glyphOutline => {
+                width = pdfAType1Width(program, glyphOutline);
+                if (fontBBox) {
+                  boundsStatus = checkType1OutlineBounds(
+                    fontBBox,
+                    glyphOutline
+                  );
+                }
+              },
             }
           );
-          outlineByName.set(name, result === "pass" ? boundsStatus : result);
+          outlineByName.set(name, {
+            outline: result === "pass" ? boundsStatus : result,
+            width: result === "pass" ? width : null,
+          });
         }
-        outline = outlineByName.get(name);
+        evidence = outlineByName.get(name);
       }
-      return { present, notdef, outline };
+      return { present, notdef, ...evidence };
     };
   }
 
@@ -1793,6 +1848,7 @@ class PdfAFontInspection {
     if (program?.status !== "pass") {
       return;
     }
+    checkGlyphWidth(this, info, path, code, gid);
     if (gid === null || program.glyphCount === null) {
       this.unknown(
         path,
@@ -1973,7 +2029,7 @@ class PdfAFontInspection {
     }
   }
 
-  async showType3(name, font, state, path, depth) {
+  async showType3(name, font, state, path, depth, info, code) {
     const procedures = this.field(font, "CharProcs");
     if (!(procedures instanceof Dict)) {
       this.note(
@@ -1982,7 +2038,10 @@ class PdfAFontInspection {
         path,
         "The Type 3 font's glyph-procedure dictionary is missing or unreadable."
       );
-      this.unknown(path, "No glyph procedure can be verified.", [GLYPH]);
+      this.unknown(path, "No glyph procedure can be verified.", [
+        GLYPH,
+        GLYPH_WIDTH,
+      ]);
       return;
     }
     this.note(
@@ -1993,7 +2052,10 @@ class PdfAFontInspection {
     );
     const procedure = name ? this.field(procedures, name) : UNKNOWN;
     if (procedure === UNKNOWN) {
-      this.unknown(path, "The Type 3 glyph could not be resolved.", [GLYPH]);
+      this.unknown(path, "The Type 3 glyph could not be resolved.", [
+        GLYPH,
+        GLYPH_WIDTH,
+      ]);
       return;
     }
     if (!(procedure instanceof BaseStream)) {
@@ -2015,6 +2077,7 @@ class PdfAFontInspection {
       glyphs.add(procedure.dict?.objId || procedure);
     }
     const bytes = await this.bytes(procedure);
+    checkGlyphWidth(this, info, path, code, null, type3Width(bytes));
     if (!bytes?.length) {
       this.unknown(path, "The Type 3 glyph procedure could not be read.", [
         GLYPH,
@@ -2061,7 +2124,7 @@ class PdfAFontInspection {
     const visible = mode !== 3 && mode !== UNKNOWN;
     // Rendering mode 3 exempts embedding and glyph presence, not Encoding.
     if (isName(info.type, "TrueType")) {
-      await this.checkTrueType(info, path);
+      await this.checkTrueType(info, path, visible);
     } else if (!(info.type instanceof Name)) {
       this.unknown(
         path,
@@ -2074,6 +2137,8 @@ class PdfAFontInspection {
       this.unknown(path, "The text rendering mode could not be established.", [
         EMBEDDED,
         GLYPH,
+        GLYPH_WIDTH,
+        ...(info.nonSymbolic ? [TTF_CMAP] : []),
       ]);
     } else if (visible && !type3) {
       program = await this.embedded(info);
@@ -2091,7 +2156,7 @@ class PdfAFontInspection {
         this.unknown(
           path,
           "The original program could not be checked for used glyphs.",
-          [GLYPH]
+          [GLYPH, GLYPH_WIDTH]
         );
       }
     }
@@ -2102,7 +2167,9 @@ class PdfAFontInspection {
       this.unknown(
         path,
         "This font's original character mapping is not supported.",
-        visible ? [GLYPH, NOTDEF, ...UNICODE_RULES] : [NOTDEF, ...UNICODE_RULES]
+        visible
+          ? [GLYPH, GLYPH_WIDTH, NOTDEF, ...UNICODE_RULES]
+          : [NOTDEF, ...UNICODE_RULES]
       );
       return;
     }
@@ -2176,7 +2243,7 @@ class PdfAFontInspection {
             this.unknown(
               path,
               "The original encoding could not establish the glyph index.",
-              visible ? [GLYPH, NOTDEF] : [NOTDEF]
+              visible ? [GLYPH, GLYPH_WIDTH, NOTDEF] : [NOTDEF]
             );
           }
           continue;
@@ -2185,6 +2252,9 @@ class PdfAFontInspection {
           info.simpleGlyph = await this.readSimpleGlyphs(info);
         }
         const glyph = trueTypeGlyph ?? info.simpleGlyph?.(code, visible);
+        if (program?.status === "pass") {
+          checkGlyphWidth(this, info, path, code, glyph?.gid, glyph?.width);
+        }
         const name = info.symbolic ? null : info.encodingInfo?.names[code];
         if (name === ".notdef" || glyph?.notdef) {
           this.note(
@@ -2215,7 +2285,7 @@ class PdfAFontInspection {
           );
         }
         if (visible && type3) {
-          await this.showType3(name, font, state, path, depth);
+          await this.showType3(name, font, state, path, depth, info, code);
         } else if (glyph?.outline) {
           this.note(
             GLYPH,
