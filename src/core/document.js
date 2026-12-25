@@ -1198,8 +1198,14 @@ class PDFDocument {
       fontInventory
     );
     fonts.checks.push(...fontFlags);
-    const { colors, transparency, usedForms, resourceDefaults, readJpx } =
-      await inspectPdfAGraphics(this.xref, trusted);
+    const {
+      colors,
+      transparency,
+      usedForms,
+      maskForms,
+      resourceDefaults,
+      readJpx,
+    } = await inspectPdfAGraphics(this.xref, trusted);
     const associatedContent = new Map();
     const content = await inspectPdfAContent(
       this.xref,
@@ -1214,7 +1220,8 @@ class PDFDocument {
       this.xref,
       trusted,
       associatedContent,
-      fileInventory
+      fileInventory,
+      maskForms
     );
     if (!trusted) {
       return {

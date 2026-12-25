@@ -1759,6 +1759,7 @@ async function inspectPdfAGraphics(xref, trusted) {
     colors: inspection.finish(),
     transparency: inspection.transparency.finish(),
     usedForms: inspection.usedForms,
+    maskForms: inspection.transparency.maskForms,
     resourceDefaults: inspection.resourceDefaults(),
     readJpx: source => inspection.transparency.readJpx(source),
   };

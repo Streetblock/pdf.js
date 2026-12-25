@@ -487,6 +487,7 @@ class PdfAEmbeddedFileInspection {
     const resources = dict.getRaw("Resources") ?? inheritedResources;
     if (isName(type, "Page")) {
       this.associations(dict, path);
+      this.thumbnail(dict.getRaw("Thumb"), `${path}/Thumb`);
       this.array(
         dict.getRaw("Annots"),
         `${path}/Annots`,
@@ -514,6 +515,47 @@ class PdfAEmbeddedFileInspection {
       this.unknown(path, "Page type is unreadable or invalid.");
     }
     this.resources(dict.getRaw("Resources"), `${path}/Resources`, depth);
+  }
+
+  thumbnail(raw, path) {
+    if (isAbsent(raw) || !this.take(path)) {
+      return;
+    }
+    const stream = this.resolve(raw);
+    if (!(stream instanceof BaseStream)) {
+      this.counts.contentPathsUninspected++;
+      return;
+    }
+    const dict = this.streamOwners.get(stream.dict.objId) || stream.dict;
+    if (!dict.has("AF")) {
+      return;
+    }
+    // ISO 32000-1, 12.3.4: a thumbnail is an image XObject even if
+    // Subtype is absent. Do not follow ignored Table 89 entries (e.g. Mask).
+    const type = this.resolve(dict.getRaw("Type"));
+    const subtype = this.resolve(dict.getRaw("Subtype"));
+    const width = this.resolve(dict.getRaw("Width"));
+    const height = this.resolve(dict.getRaw("Height"));
+    if (
+      (!isAbsent(type) && !isName(type, "XObject")) ||
+      (!isAbsent(subtype) && !isName(subtype, "Image")) ||
+      !Number.isInteger(width) ||
+      width < 1 ||
+      !Number.isInteger(height) ||
+      height < 1
+    ) {
+      this.counts.contentPathsUninspected++;
+      return;
+    }
+    this.xobjectAssociations(dict, this.location(raw, path));
+  }
+
+  xobjectAssociations(dict, path) {
+    // One stream can also be named in Resources. Count its AF array once
+    // without suppressing traversal of its other roles.
+    if (this.enter("XObject AF", dict)) {
+      this.associations(dict, path);
+    }
   }
 
   resources(raw, path, depth) {
@@ -562,7 +604,7 @@ class PdfAEmbeddedFileInspection {
     }
     const subtype = this.resolve(dict.getRaw("Subtype"));
     if (isName(subtype, "Form") || isName(subtype, "Image")) {
-      this.associations(dict, path);
+      this.xobjectAssociations(dict, path);
       if (isName(subtype, "Form")) {
         this.markedContent(dict, path, dict.getRaw("Resources"));
         this.resources(dict.getRaw("Resources"), `${path}/Resources`, depth);
@@ -637,7 +679,7 @@ class PdfAEmbeddedFileInspection {
     }
   }
 
-  inspect(trusted, fileInventory) {
+  inspect(trusted, fileInventory, maskForms) {
     this.streamOwners = fileInventory.streamOwners;
     if (!trusted || this.xref.encrypt) {
       this.unknown(
@@ -665,6 +707,15 @@ class PdfAEmbeddedFileInspection {
       }
     }
     this.page(catalog.getRaw("Pages"), "/Root/Pages", 0);
+    // Only structurally verified mask groups selected by gs. For marked
+    // content, the content inspector additionally requires actual Form use.
+    for (const { raw, path } of maskForms.values()) {
+      if (this.visits >= MAX_VISITS) {
+        this.unknown(path, "Soft-mask traversal limit exceeded.");
+        break;
+      }
+      this.xobject(raw, this.location(raw, path), 0);
+    }
     this.structure(catalog.getRaw("StructTreeRoot"), "/Root/StructTreeRoot", 0);
     const form = this.resolve(catalog.getRaw("AcroForm"));
     if (!isAbsent(form)) {
@@ -680,14 +731,14 @@ class PdfAEmbeddedFileInspection {
         this.resources(form.getRaw("DR"), "/Root/AcroForm/DR", 0);
       }
     }
-    // A soft mask, thumbnail or other stream outside the paths above may
-    // carry an association. Its role is not proved by its subtype alone.
+    // A stream outside the paths above may carry an association.
+    // Its role is not proved by its subtype alone.
     // Type 3 glyphs also have their own content and resource resolution.
     if (fileInventory.hasCharProcs) {
       this.counts.contentPathsUninspected++;
     }
     for (const [id, dict] of this.streamOwners) {
-      if (this.visited.get("XObject")?.has(dict)) {
+      if (this.visited.get("XObject AF")?.has(dict)) {
         continue;
       }
       if (
@@ -773,10 +824,11 @@ function inspectPdfAEmbeddedFiles(
   xref,
   trusted,
   associatedContent,
-  fileInventory
+  fileInventory,
+  maskForms
 ) {
   const inspector = new PdfAEmbeddedFileInspection(xref, associatedContent);
-  inspector.inspect(trusted, fileInventory);
+  inspector.inspect(trusted, fileInventory, maskForms);
   return inspector.finish();
 }
 

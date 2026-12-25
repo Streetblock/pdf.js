@@ -118,6 +118,7 @@ class TransparencyInspection {
     this.groups = new Set();
     this.states = new Set();
     this.masks = new Set();
+    this.maskForms = new Map();
     this.maskImages = new Set();
     this.functionBudget = 8192;
     this.jpxResults = new Map();
@@ -500,6 +501,14 @@ class TransparencyInspection {
         "The source must be a transparency group with an explicit blending colour space for /Luminosity."
       );
       return descriptor;
+    }
+
+    // A gs operator has selected this mask. Its G entry is a Form XObject
+    // even without a Do operator (ISO 32000-1, Table 144 and 11.6.6).
+    // Keep only the reference and the first path, never the stream bytes.
+    const id = stream.dict.objId;
+    if (id && !this.maskForms.has(id) && absent(host.get(stream.dict, "Ref"))) {
+      this.maskForms.set(id, { raw: mask.getRaw("G"), path: path + "/G" });
     }
 
     const backdrop = luminosity ? host.get(mask, "BC") : null;

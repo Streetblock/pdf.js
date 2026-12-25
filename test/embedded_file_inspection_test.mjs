@@ -611,7 +611,41 @@ test("PDF/A embedded file rules distinguish general associations from catalog-on
       [9, "[4 0 R]"],
     ],
   });
+  const mask = (keys, body, paint = "/State gs 0 0 1 1 re f") => ({
+    missingAF: true,
+    documentObjects: [
+      [
+        3,
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Resources << /ExtGState << /State << /SMask << /S /Alpha /G 9 0 R >> >> >> >> /Contents 8 0 R >>",
+      ],
+      [8, stream(paint, "")],
+      [
+        9,
+        stream(
+          body,
+          "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Group << /S /Transparency >> " +
+            keys
+        ),
+      ],
+    ],
+  });
+  const maskProperties = "/Resources << /Properties << /File [4 0 R] >> >>";
+  const maskContent = "/AF /File BDC 0 0 1 1 re f EMC";
+  const thumb =
+    "/Width 1 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /AF [4 0 R]";
+  const thumbnail = keys => ({
+    missingAF: true,
+    pageExtras: "/Thumb 8 0 R",
+    documentObjects: [[8, stream("A", keys)]],
+  });
   const scenarios = [
+    [thumbnail(thumb), [["6.8-4", "pass"]]],
+    [thumbnail("/Subtype /Image " + thumb), [["6.8-4", "pass"]]],
+    [thumbnail("/Subtype /Form " + thumb), [["6.8-4", "unknown"]]],
+    [mask("/Resources << >> /AF [4 0 R]", "q Q"), [["6.8-4", "pass"]]],
+    [mask(maskProperties, maskContent), [["6.8-4", "pass"]]],
+    [mask(maskProperties, "q Q"), [["6.8-4", "fail"]]],
+    [mask(maskProperties, maskContent, "q Q"), [["6.8-4", "unknown"]]],
     [marked("/AF /File BDC q Q EMC"), [["6.8-4", "pass"]]],
     [
       marked("/Span <<>> BDC q Q EMC", "/AcroForm << /Fields [] >>"),
